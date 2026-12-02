@@ -68,6 +68,7 @@ fun DeltaApp(navigator: DeltaNavigator = remember { DeltaNavigator() }) {
                 SaveConflictDialog(
                     conflicts = syncState.pendingConflicts,
                     resolvingConflictId = syncState.resolvingConflictId,
+                    provider = syncState.provider,
                     onResolve = { conflict, choice -> sync.resolveConflict(conflict, choice) },
                     onDismiss = { sync.dismissConflictPrompt() },
                 )

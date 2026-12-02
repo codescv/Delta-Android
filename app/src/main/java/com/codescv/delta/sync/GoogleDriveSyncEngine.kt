@@ -35,6 +35,8 @@ class GoogleDriveSyncEngine(
     private val isGameRunning: (RomEntry) -> Boolean = { saveFileManager.isRunning(it) },
     private val clock: SyncClock = SyncClock.SYSTEM,
     private val shouldPersistBaseline: () -> Boolean = { true },
+    private val provider: SyncProvider = SyncProvider.GOOGLE_DRIVE,
+    private val expectedBaselineScope: String? = null,
 ) {
     private enum class FileSyncOutcome {
         NONE,
@@ -57,6 +59,12 @@ class GoogleDriveSyncEngine(
         val initialState = loadBaselineState()
         val baseline = initialState.files.toMutableMap()
         var activeRootFolderId: String? = initialState.rootFolderId
+        if (expectedBaselineScope != null && initialState.scopeKey != null &&
+            initialState.scopeKey != expectedBaselineScope
+        ) {
+            baseline.clear()
+            activeRootFolderId = null
+        }
         var uploaded = 0
         var downloaded = 0
         var skipped = 0
@@ -66,7 +74,15 @@ class GoogleDriveSyncEngine(
         val errors = mutableListOf<String>()
 
         try {
-            onProgress(DeltaI18n.tr(StrKey.SYNC_PROGRESS_CONNECTING))
+            onProgress(
+                DeltaI18n.tr(
+                    if (provider == SyncProvider.WEBDAV) {
+                        StrKey.SYNC_PROGRESS_CONNECTING_WEBDAV
+                    } else {
+                        StrKey.SYNC_PROGRESS_CONNECTING
+                    },
+                ),
+            )
             val rootFolder = driveApi.findOrCreateFolder(DELTA_SYNC_ROOT_FOLDER, parentId = null)
             // Account switch guard: if the Drive root folder ID changed, old baseline entries
             // belong to a different account and must be cleared so local saves are never silently overwritten.
@@ -111,13 +127,24 @@ class GoogleDriveSyncEngine(
                     pendingConflicts += gameStats.pendingConflicts
                 } catch (authErr: GDriveAuthException) {
                     throw authErr
+                } catch (apiErr: DriveApiException) {
+                    if (apiErr.reason == "auth" && (apiErr.status == 401 || apiErr.status == 403)) {
+                        throw apiErr
+                    }
+                    errors += "${rom.title}: ${redactSecrets(apiErr.message ?: apiErr.javaClass.simpleName)}"
                 } catch (e: Exception) {
                     errors += "${rom.title}: ${redactSecrets(e.message ?: e.javaClass.simpleName)}"
                 }
             }
         } finally {
             if (shouldPersistBaseline()) {
-                saveBaselineState(SyncBaselineState(rootFolderId = activeRootFolderId, files = baseline))
+                saveBaselineState(
+                    SyncBaselineState(
+                        rootFolderId = activeRootFolderId,
+                        scopeKey = expectedBaselineScope ?: initialState.scopeKey,
+                        files = baseline,
+                    ),
+                )
             }
         }
 
@@ -485,24 +512,37 @@ class GoogleDriveSyncEngine(
             }
         } finally {
             if (baselineModified && shouldPersistBaseline()) {
-                saveBaselineState(SyncBaselineState(rootFolderId = activeRootFolderId, files = baseline))
+                saveBaselineState(
+                    SyncBaselineState(
+                        rootFolderId = activeRootFolderId,
+                        scopeKey = expectedBaselineScope ?: initialState.scopeKey,
+                        files = baseline,
+                    ),
+                )
             }
         }
     }
 
+    private fun staleConflictException(): StaleConflictException =
+        if (provider == SyncProvider.WEBDAV) {
+            StaleConflictException(DeltaI18n.tr(StrKey.SYNC_ERR_STALE_CONFLICT_WEBDAV))
+        } else {
+            StaleConflictException()
+        }
+
     private fun verifyRemoteUnchanged(conflict: SyncConflict, currentRemote: DriveFile?) {
         if (currentRemote == null || currentRemote.id != conflict.remoteFileId) {
-            throw StaleConflictException()
+            throw staleConflictException()
         }
         val expectedMd5 = conflict.remoteMd5
         if (expectedMd5 != null) {
             if (currentRemote.md5Checksum == null ||
                 !currentRemote.md5Checksum.equals(expectedMd5, ignoreCase = true)
             ) {
-                throw StaleConflictException()
+                throw staleConflictException()
             }
         } else if (currentRemote.modifiedTimeMs != conflict.remoteMtimeMs) {
-            throw StaleConflictException()
+            throw staleConflictException()
         }
     }
 

@@ -56,6 +56,14 @@ class GoogleDriveSyncManager(
             uploadBase = uploadBase,
         )
     },
+    private val webDavClientFactory: (baseUrl: String, username: String, password: String) -> WebDavDriveClient = { url, user, pass ->
+        WebDavDriveClient(
+            baseUrl = url,
+            username = user,
+            password = pass,
+            clock = clock,
+        )
+    },
 ) {
     companion object {
         const val AUTO_SYNC_DEBOUNCE_MS = 30_000L
@@ -64,7 +72,10 @@ class GoogleDriveSyncManager(
             "304560912778-dr91a3ultmqer7155tmc0oevi84k7bd9.apps.googleusercontent.com"
     }
 
-    private val baselineFile: File get() = File(filesDir, SYNC_STATE_FILE_NAME)
+    private val driveBaselineFile: File get() = File(filesDir, SYNC_STATE_FILE_NAME)
+    private val webDavBaselineFile: File get() = File(filesDir, WEBDAV_SYNC_STATE_FILE_NAME)
+
+    private fun activeProvider(): SyncProvider = SyncProvider.fromRaw(preferences.value.syncProvider)
 
     private val _uiState = MutableStateFlow(initialUiState())
     val uiState: StateFlow<SyncUiState> = _uiState.asStateFlow()
@@ -98,12 +109,193 @@ class GoogleDriveSyncManager(
             runCatching { secretStore.save(updated) }
             creds = updated
         }
+        val webDav = secretStore.loadWebDav()
         return SyncUiState(
+            provider = activeProvider(),
             isSignedIn = creds.isSignedIn,
             accountEmail = creds.accountEmail,
             accountName = creds.accountName,
             clientId = creds.clientId,
+            isWebDavConnected = webDav.isConfigured,
+            webDavServerUrl = webDav.serverUrl,
+            webDavUsername = webDav.username,
+            webDavHasPassword = webDav.password.isNotEmpty(),
         )
+    }
+
+    /**
+     * Switches the active cloud sync provider without discarding the other provider's credentials
+     * or baseline file. Cancels any in-flight sync/resolution for the previous provider.
+     */
+    suspend fun setProvider(provider: SyncProvider) {
+        if (activeProvider() == provider && _uiState.value.provider == provider) return
+        authGeneration.incrementAndGet()
+        if (provider != SyncProvider.GOOGLE_DRIVE) {
+            cancelSignIn()
+        }
+        val (runningSync, runningResolutions) = flightMutex.withLock {
+            val s = activeSync
+            activeSync = null
+            val res = activeResolutions.toList()
+            activeResolutions.clear()
+            s to res
+        }
+        runningSync?.cancel()
+        runningResolutions.forEach { it.cancel() }
+        preferences.update { it.copy(syncProvider = provider.raw) }
+        val creds = secretStore.load()
+        val webDav = secretStore.loadWebDav()
+        _uiState.update {
+            it.copy(
+                provider = provider,
+                isSignedIn = creds.isSignedIn,
+                accountEmail = creds.accountEmail,
+                accountName = creds.accountName,
+                clientId = creds.clientId,
+                isWebDavConnected = webDav.isConfigured,
+                webDavServerUrl = webDav.serverUrl,
+                webDavUsername = webDav.username,
+                webDavHasPassword = webDav.password.isNotEmpty(),
+                isTestingWebDav = false,
+                isSyncing = false,
+                progressMessage = null,
+                lastResult = null,
+                lastSyncedAtMs = 0L,
+                lastError = null,
+                pendingConflicts = emptyList(),
+                resolvingConflictId = null,
+                conflictPromptDismissed = false,
+            )
+        }
+    }
+
+    /**
+     * Tests the WebDAV endpoint (`PROPFIND Depth: 0`) and, on success, encrypts and persists the
+     * credentials in [SyncSecretStore]. Resets the WebDAV baseline if the normalized server URL changed.
+     * Google Drive OAuth credentials and baseline are untouched.
+     */
+    suspend fun testAndConnectWebDav(
+        serverUrl: String,
+        username: String,
+        password: String,
+        reuseStoredPasswordIfBlank: Boolean = false,
+    ): Result<Unit> {
+        val normalizedUrl = WebDavDriveClient.normalizeBaseUrl(serverUrl)
+        val trimmedUser = username.trim()
+        if (!WebDavDriveClient.isValidBaseUrl(normalizedUrl)) {
+            val err = IllegalArgumentException(DeltaI18n.tr(StrKey.SYNC_ERR_WEBDAV_INVALID_URL))
+            _uiState.update { it.copy(isTestingWebDav = false, lastError = err.message) }
+            return Result.failure(err)
+        }
+        val prev = secretStore.loadWebDav()
+        val effectivePassword = when {
+            password.isNotEmpty() -> password
+            reuseStoredPasswordIfBlank &&
+                prev.normalizedUrl == normalizedUrl &&
+                prev.username.trim() == trimmedUser &&
+                prev.password.isNotEmpty() ->
+                prev.password
+            else -> ""
+        }
+        _uiState.update { it.copy(isTestingWebDav = true, lastError = null) }
+        return try {
+            val client = webDavClientFactory(normalizedUrl, trimmedUser, effectivePassword)
+            withContext(Dispatchers.IO) {
+                client.testConnection()
+            }
+            if (activeProvider() == SyncProvider.WEBDAV) {
+                authGeneration.incrementAndGet()
+                val (runningSync, runningResolutions) = flightMutex.withLock {
+                    val s = activeSync
+                    activeSync = null
+                    val res = activeResolutions.toList()
+                    activeResolutions.clear()
+                    s to res
+                }
+                runningSync?.cancel()
+                runningResolutions.forEach { it.cancel() }
+            }
+            val accountChanged = prev.normalizedUrl != normalizedUrl || prev.username.trim() != trimmedUser
+            withContext(Dispatchers.IO) {
+                if (accountChanged) {
+                    runCatching { webDavBaselineFile.delete() }
+                }
+                secretStore.saveWebDav(
+                    StoredWebDavCredentials(
+                        serverUrl = normalizedUrl,
+                        username = trimmedUser,
+                        password = effectivePassword,
+                        isConnected = true,
+                    ),
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    isWebDavConnected = true,
+                    webDavServerUrl = normalizedUrl,
+                    webDavUsername = trimmedUser,
+                    webDavHasPassword = effectivePassword.isNotEmpty(),
+                    isTestingWebDav = false,
+                    lastError = null,
+                    pendingConflicts = if (it.provider == SyncProvider.WEBDAV) emptyList() else it.pendingConflicts,
+                    resolvingConflictId = if (it.provider == SyncProvider.WEBDAV) null else it.resolvingConflictId,
+                    conflictPromptDismissed = if (it.provider == SyncProvider.WEBDAV) false else it.conflictPromptDismissed,
+                )
+            }
+            Result.success(Unit)
+        } catch (ce: CancellationException) {
+            _uiState.update { it.copy(isTestingWebDav = false) }
+            throw ce
+        } catch (e: Exception) {
+            val msg = redactSecrets(
+                e.message ?: DeltaI18n.tr(StrKey.SYNC_WEBDAV_CONNECT_FAILED),
+                extraSecrets = listOfNotNull(effectivePassword.takeIf { it.isNotEmpty() }),
+            )
+            _uiState.update { it.copy(isTestingWebDav = false, lastError = msg) }
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Disconnects WebDAV, wipes the stored WebDAV password, and deletes the WebDAV sync baseline.
+     * Google Drive credentials and baseline are never modified.
+     */
+    suspend fun disconnectWebDav() {
+        val isWebDavActive = activeProvider() == SyncProvider.WEBDAV
+        if (isWebDavActive) {
+            authGeneration.incrementAndGet()
+            val (runningSync, runningResolutions) = flightMutex.withLock {
+                val s = activeSync
+                activeSync = null
+                val res = activeResolutions.toList()
+                activeResolutions.clear()
+                s to res
+            }
+            runningSync?.cancel()
+            runningResolutions.forEach { it.cancel() }
+        }
+        withContext(Dispatchers.IO) {
+            runCatching { secretStore.clearWebDav(preserveEndpoint = true) }
+            runCatching { webDavBaselineFile.delete() }
+        }
+        val cleared = secretStore.loadWebDav()
+        _uiState.update { state ->
+            state.copy(
+                isWebDavConnected = false,
+                webDavServerUrl = cleared.serverUrl,
+                webDavUsername = cleared.username,
+                webDavHasPassword = false,
+                isTestingWebDav = false,
+                isSyncing = if (isWebDavActive) false else state.isSyncing,
+                progressMessage = if (isWebDavActive) null else state.progressMessage,
+                lastResult = if (isWebDavActive) null else state.lastResult,
+                lastSyncedAtMs = if (isWebDavActive) 0L else state.lastSyncedAtMs,
+                lastError = if (isWebDavActive) null else state.lastError,
+                pendingConflicts = if (isWebDavActive) emptyList() else state.pendingConflicts,
+                resolvingConflictId = if (isWebDavActive) null else state.resolvingConflictId,
+                conflictPromptDismissed = if (isWebDavActive) false else state.conflictPromptDismissed,
+            )
+        }
     }
 
     fun saveOAuthConfig(clientId: String) {
@@ -282,7 +474,7 @@ class GoogleDriveSyncManager(
             runCatching {
                 secretStore.save(StoredOAuthCredentials(clientId = nextClientId, clientSecret = ""))
             }
-            runCatching { baselineFile.delete() }
+            runCatching { driveBaselineFile.delete() }
         }
         _uiState.update {
             it.copy(
@@ -344,13 +536,43 @@ class GoogleDriveSyncManager(
         choice: ConflictChoice,
     ): Result<Unit> {
         val gen = authGeneration.get()
-        val creds = secretStore.load()
-        if (!creds.isSignedIn) {
-            val err = IllegalStateException(DeltaI18n.tr(StrKey.SYNC_ERR_NOT_SIGNED_IN))
-            if (authGeneration.get() == gen) {
-                _uiState.update { it.copy(isSignedIn = false, resolvingConflictId = null, lastError = err.message) }
+        val provider = activeProvider()
+        var extraSecrets: List<String> = emptyList()
+        val driveApi: DriveApi
+        val activeBaselineFile: File
+        val scopeKey: String?
+
+        when (provider) {
+            SyncProvider.GOOGLE_DRIVE -> {
+                val creds = secretStore.load()
+                if (!creds.isSignedIn) {
+                    val err = IllegalStateException(DeltaI18n.tr(StrKey.SYNC_ERR_NOT_SIGNED_IN))
+                    if (authGeneration.get() == gen) {
+                        _uiState.update { it.copy(isSignedIn = false, resolvingConflictId = null, lastError = err.message) }
+                    }
+                    return Result.failure(err)
+                }
+                val tokenProvider = getOrCreateTokenProvider(creds, gen)
+                driveApi = driveApiFactory(tokenProvider)
+                activeBaselineFile = driveBaselineFile
+                scopeKey = null
             }
-            return Result.failure(err)
+            SyncProvider.WEBDAV -> {
+                val webDav = secretStore.loadWebDav()
+                if (!webDav.isConfigured) {
+                    val err = IllegalStateException(DeltaI18n.tr(StrKey.SYNC_ERR_WEBDAV_NOT_CONNECTED))
+                    if (authGeneration.get() == gen) {
+                        _uiState.update { it.copy(isWebDavConnected = false, resolvingConflictId = null, lastError = err.message) }
+                    }
+                    return Result.failure(err)
+                }
+                if (webDav.password.isNotEmpty()) {
+                    extraSecrets = listOf(webDav.password)
+                }
+                driveApi = webDavClientFactory(webDav.normalizedUrl, webDav.username, webDav.password)
+                activeBaselineFile = webDavBaselineFile
+                scopeKey = "${webDav.normalizedUrl}|${webDav.username.trim()}"
+            }
         }
 
         _uiState.update { it.copy(resolvingConflictId = conflict.id, lastError = null) }
@@ -364,15 +586,15 @@ class GoogleDriveSyncManager(
         )
 
         return try {
-            val tokenProvider = getOrCreateTokenProvider(creds, gen)
-            val driveApi = driveApiFactory(tokenProvider)
             val engine = GoogleDriveSyncEngine(
                 driveApi = driveApi,
                 saveFileManager = saves,
-                baselineFile = baselineFile,
+                baselineFile = activeBaselineFile,
                 isGameRunning = { rom -> saves.isRunning(rom) },
                 clock = clock,
                 shouldPersistBaseline = { authGeneration.get() == gen },
+                provider = provider,
+                expectedBaselineScope = scopeKey,
             )
             val roms = romsProvider()
             withContext(Dispatchers.IO) {
@@ -422,7 +644,11 @@ class GoogleDriveSyncManager(
             }
             throw ce
         } catch (stale: StaleConflictException) {
-            val msg = redactSecrets(stale.message ?: DeltaI18n.tr(StrKey.SYNC_ERR_STALE_CONFLICT))
+            val fallbackStale = DeltaI18n.tr(
+                if (provider == SyncProvider.WEBDAV) StrKey.SYNC_ERR_STALE_CONFLICT_WEBDAV
+                else StrKey.SYNC_ERR_STALE_CONFLICT,
+            )
+            val msg = redactSecrets(stale.message ?: fallbackStale, extraSecrets)
             if (authGeneration.get() == gen) {
                 _uiState.update { it.copy(resolvingConflictId = null, lastError = msg) }
                 // Refresh pending conflicts asynchronously once engineMutex is released.
@@ -434,7 +660,7 @@ class GoogleDriveSyncManager(
             }
             Result.failure(stale)
         } catch (e: Exception) {
-            val msg = redactSecrets(e.message ?: e.javaClass.simpleName)
+            val msg = redactSecrets(e.message ?: e.javaClass.simpleName, extraSecrets)
             if (authGeneration.get() == gen) {
                 _uiState.update { it.copy(resolvingConflictId = null, lastError = msg) }
             }
@@ -443,13 +669,17 @@ class GoogleDriveSyncManager(
     }
 
     /**
-     * Triggers a non-blocking background auto-sync if `syncAutoEnabled && isSignedIn`.
+     * Triggers a non-blocking background auto-sync if `syncAutoEnabled` and the active provider is connected.
      * When [debounce] is true (e.g. app foreground resume), skips if synced within [AUTO_SYNC_DEBOUNCE_MS].
      */
     fun triggerAutoSync(reason: String, debounce: Boolean = false) {
         val prefs = preferences.value
         if (!prefs.syncAutoEnabled) return
-        if (!secretStore.load().isSignedIn) return
+        val ready = when (activeProvider()) {
+            SyncProvider.GOOGLE_DRIVE -> secretStore.load().isSignedIn
+            SyncProvider.WEBDAV -> secretStore.loadWebDav().isConfigured
+        }
+        if (!ready) return
         val now = clock.nowMs()
         if (debounce && now - lastAutoSyncAtMs < AUTO_SYNC_DEBOUNCE_MS) return
         lastAutoSyncAtMs = now
@@ -492,11 +722,39 @@ class GoogleDriveSyncManager(
 
     private suspend fun executeSync(): SyncResult {
         val gen = authGeneration.get()
-        val creds = secretStore.load()
-        if (!creds.isSignedIn) {
-            val err = DeltaI18n.tr(StrKey.SYNC_ERR_NOT_SIGNED_IN)
-            _uiState.update { it.copy(isSignedIn = false, isSyncing = false, lastError = err) }
-            return SyncResult(errors = listOf(err), syncedAtMs = clock.nowMs())
+        val provider = activeProvider()
+        var extraSecrets: List<String> = emptyList()
+        val driveApi: DriveApi
+        val activeBaselineFile: File
+        val scopeKey: String?
+
+        when (provider) {
+            SyncProvider.GOOGLE_DRIVE -> {
+                val creds = secretStore.load()
+                if (!creds.isSignedIn) {
+                    val err = DeltaI18n.tr(StrKey.SYNC_ERR_NOT_SIGNED_IN)
+                    _uiState.update { it.copy(isSignedIn = false, isSyncing = false, lastError = err) }
+                    return SyncResult(errors = listOf(err), syncedAtMs = clock.nowMs())
+                }
+                val tokenProvider = getOrCreateTokenProvider(creds, gen)
+                driveApi = driveApiFactory(tokenProvider)
+                activeBaselineFile = driveBaselineFile
+                scopeKey = null
+            }
+            SyncProvider.WEBDAV -> {
+                val webDav = secretStore.loadWebDav()
+                if (!webDav.isConfigured) {
+                    val err = DeltaI18n.tr(StrKey.SYNC_ERR_WEBDAV_NOT_CONNECTED)
+                    _uiState.update { it.copy(isWebDavConnected = false, isSyncing = false, lastError = err) }
+                    return SyncResult(errors = listOf(err), syncedAtMs = clock.nowMs())
+                }
+                if (webDav.password.isNotEmpty()) {
+                    extraSecrets = listOf(webDav.password)
+                }
+                driveApi = webDavClientFactory(webDav.normalizedUrl, webDav.username, webDav.password)
+                activeBaselineFile = webDavBaselineFile
+                scopeKey = "${webDav.normalizedUrl}|${webDav.username.trim()}"
+            }
         }
 
         _uiState.update {
@@ -516,15 +774,15 @@ class GoogleDriveSyncManager(
         )
 
         return try {
-            val tokenProvider = getOrCreateTokenProvider(creds, gen)
-            val driveApi = driveApiFactory(tokenProvider)
             val engine = GoogleDriveSyncEngine(
                 driveApi = driveApi,
                 saveFileManager = saves,
-                baselineFile = baselineFile,
+                baselineFile = activeBaselineFile,
                 isGameRunning = { rom -> saves.isRunning(rom) },
                 clock = clock,
                 shouldPersistBaseline = { authGeneration.get() == gen },
+                provider = provider,
+                expectedBaselineScope = scopeKey,
             )
             val result = withContext(Dispatchers.IO) {
                 engine.syncAll(
@@ -562,7 +820,7 @@ class GoogleDriveSyncManager(
             }
             throw ce
         } catch (authErr: GDriveAuthException) {
-            val msg = redactSecrets(authErr.message ?: DeltaI18n.tr(StrKey.SYNC_ERR_AUTH_REQUIRED))
+            val msg = redactSecrets(authErr.message ?: DeltaI18n.tr(StrKey.SYNC_ERR_AUTH_REQUIRED), extraSecrets)
             if (authGeneration.get() == gen) {
                 _uiState.update {
                     it.copy(
@@ -574,7 +832,7 @@ class GoogleDriveSyncManager(
             }
             SyncResult(errors = listOf(msg), syncedAtMs = clock.nowMs())
         } catch (e: Exception) {
-            val msg = redactSecrets(e.message ?: e.javaClass.simpleName)
+            val msg = redactSecrets(e.message ?: e.javaClass.simpleName, extraSecrets)
             if (authGeneration.get() == gen) {
                 _uiState.update {
                     it.copy(

@@ -25,13 +25,27 @@ data class StoredOAuthCredentials(
     val isSignedIn: Boolean get() = refreshToken.isNotBlank() || accessToken.isNotBlank()
 }
 
+@Serializable
+data class StoredWebDavCredentials(
+    val serverUrl: String = "",
+    val username: String = "",
+    val password: String = "",
+    val isConnected: Boolean = false,
+) {
+    val normalizedUrl: String get() = serverUrl.trim().trimEnd('/')
+    val isConfigured: Boolean get() = isConnected && normalizedUrl.isNotEmpty()
+}
+
 /**
- * Storage boundary for OAuth client credentials and tokens.
+ * Storage boundary for OAuth client credentials/tokens and WebDAV credentials.
  * Production uses [AndroidKeystoreSyncSecretStore]; JVM unit tests use [InMemorySyncSecretStore].
  */
 interface SyncSecretStore {
     fun load(): StoredOAuthCredentials
     fun save(credentials: StoredOAuthCredentials)
+
+    fun loadWebDav(): StoredWebDavCredentials = StoredWebDavCredentials()
+    fun saveWebDav(credentials: StoredWebDavCredentials) {}
 
     /** Clears OAuth tokens and user identity while preserving the configured GCP client ID/secret. */
     fun clearTokens() {
@@ -43,13 +57,34 @@ interface SyncSecretStore {
             ),
         )
     }
+
+    /** Disconnects WebDAV and wipes the stored password while optionally keeping serverUrl/username. */
+    fun clearWebDav(preserveEndpoint: Boolean = true) {
+        val current = loadWebDav()
+        saveWebDav(
+            if (preserveEndpoint) {
+                StoredWebDavCredentials(
+                    serverUrl = current.serverUrl,
+                    username = current.username,
+                    password = "",
+                    isConnected = false,
+                )
+            } else {
+                StoredWebDavCredentials()
+            },
+        )
+    }
 }
 
 class InMemorySyncSecretStore(
     initial: StoredOAuthCredentials = StoredOAuthCredentials(),
+    initialWebDav: StoredWebDavCredentials = StoredWebDavCredentials(),
 ) : SyncSecretStore {
     @Volatile
     private var state: StoredOAuthCredentials = initial
+
+    @Volatile
+    private var webDavState: StoredWebDavCredentials = initialWebDav
 
     @Synchronized
     override fun load(): StoredOAuthCredentials = state
@@ -58,11 +93,19 @@ class InMemorySyncSecretStore(
     override fun save(credentials: StoredOAuthCredentials) {
         state = credentials
     }
+
+    @Synchronized
+    override fun loadWebDav(): StoredWebDavCredentials = webDavState
+
+    @Synchronized
+    override fun saveWebDav(credentials: StoredWebDavCredentials) {
+        webDavState = credentials
+    }
 }
 
 /**
- * Encrypts [StoredOAuthCredentials] at rest using an Android Keystore AES-256/GCM/NoPadding key
- * and stores the IV + ciphertext in private SharedPreferences.
+ * Encrypts [StoredOAuthCredentials] and [StoredWebDavCredentials] at rest using an Android Keystore
+ * AES-256/GCM/NoPadding key and stores the IV + ciphertext in private SharedPreferences.
  */
 class AndroidKeystoreSyncSecretStore(
     context: Context,
@@ -73,15 +116,8 @@ class AndroidKeystoreSyncSecretStore(
 
     @Synchronized
     override fun load(): StoredOAuthCredentials {
-        val encoded = prefs.getString(KEY_PAYLOAD, null) ?: return StoredOAuthCredentials()
+        val plain = decryptPayload(KEY_PAYLOAD) ?: return StoredOAuthCredentials()
         return runCatching {
-            val raw = Base64.getDecoder().decode(encoded)
-            if (raw.size <= GCM_IV_BYTES) return StoredOAuthCredentials()
-            val iv = raw.copyOfRange(0, GCM_IV_BYTES)
-            val cipherText = raw.copyOfRange(GCM_IV_BYTES, raw.size)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            val plain = cipher.doFinal(cipherText).toString(Charsets.UTF_8)
             syncJson.decodeFromString<StoredOAuthCredentials>(plain)
         }.getOrElse {
             StoredOAuthCredentials()
@@ -90,7 +126,39 @@ class AndroidKeystoreSyncSecretStore(
 
     @Synchronized
     override fun save(credentials: StoredOAuthCredentials) {
-        val plain = syncJson.encodeToString(credentials).toByteArray(Charsets.UTF_8)
+        encryptPayload(KEY_PAYLOAD, syncJson.encodeToString(credentials))
+    }
+
+    @Synchronized
+    override fun loadWebDav(): StoredWebDavCredentials {
+        val plain = decryptPayload(KEY_WEBDAV_PAYLOAD) ?: return StoredWebDavCredentials()
+        return runCatching {
+            syncJson.decodeFromString<StoredWebDavCredentials>(plain)
+        }.getOrElse {
+            StoredWebDavCredentials()
+        }
+    }
+
+    @Synchronized
+    override fun saveWebDav(credentials: StoredWebDavCredentials) {
+        encryptPayload(KEY_WEBDAV_PAYLOAD, syncJson.encodeToString(credentials))
+    }
+
+    private fun decryptPayload(prefKey: String): String? {
+        val encoded = prefs.getString(prefKey, null) ?: return null
+        return runCatching {
+            val raw = Base64.getDecoder().decode(encoded)
+            if (raw.size <= GCM_IV_BYTES) return null
+            val iv = raw.copyOfRange(0, GCM_IV_BYTES)
+            val cipherText = raw.copyOfRange(GCM_IV_BYTES, raw.size)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.doFinal(cipherText).toString(Charsets.UTF_8)
+        }.getOrNull()
+    }
+
+    private fun encryptPayload(prefKey: String, plainText: String) {
+        val plain = plainText.toByteArray(Charsets.UTF_8)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
         val iv = cipher.iv
@@ -99,7 +167,7 @@ class AndroidKeystoreSyncSecretStore(
         System.arraycopy(iv, 0, combined, 0, iv.size)
         System.arraycopy(cipherText, 0, combined, iv.size, cipherText.size)
         val encoded = Base64.getEncoder().encodeToString(combined)
-        prefs.edit().putString(KEY_PAYLOAD, encoded).apply()
+        prefs.edit().putString(prefKey, encoded).apply()
     }
 
     private fun getOrCreateSecretKey(): SecretKey {
@@ -123,6 +191,7 @@ class AndroidKeystoreSyncSecretStore(
         private const val DEFAULT_KEY_ALIAS = "delta_gdrive_sync_aes_gcm_v1"
         private const val DEFAULT_PREFS_NAME = "delta_gdrive_sync_secrets"
         private const val KEY_PAYLOAD = "oauth_credentials_v1"
+        private const val KEY_WEBDAV_PAYLOAD = "webdav_credentials_v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_IV_BYTES = 12
         private const val GCM_TAG_BITS = 128

@@ -8,8 +8,8 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val deltaVersionName = "2.2.0"
-val deltaVersionCode = 20200
+val deltaVersionName = "2.3.0"
+val deltaVersionCode = 20300
 
 val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
@@ -246,6 +246,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.coil.compose)
+    implementation(libs.okhttp)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.core)

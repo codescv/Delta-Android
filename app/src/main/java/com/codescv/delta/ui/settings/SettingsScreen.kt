@@ -67,6 +67,8 @@ import com.codescv.delta.i18n.StrKey
 import com.codescv.delta.i18n.str
 import com.codescv.delta.settings.AppPreferences
 import com.codescv.delta.settings.PreferencesStore
+import com.codescv.delta.sync.SyncProvider
+import com.codescv.delta.sync.WebDavDriveClient
 import com.codescv.delta.ui.components.FormCheckRow
 import com.codescv.delta.ui.components.FormDivider
 import com.codescv.delta.ui.components.FormRow
@@ -348,7 +350,10 @@ private fun SettingsRoot(prefs: AppPreferences, nav: SettingsNav, onClose: () ->
                     value = when {
                         syncState.pendingConflicts.isNotEmpty() ->
                             strings.format(StrKey.SETTINGS_CONFLICTS_BADGE, syncState.pendingConflicts.size)
-                        syncState.isSignedIn -> syncState.accountEmail.ifBlank { "Google Drive" }
+                        syncState.provider == SyncProvider.WEBDAV && syncState.isWebDavConnected ->
+                            WebDavDriveClient.hostDisplayLabel(syncState.webDavServerUrl)
+                        syncState.provider == SyncProvider.GOOGLE_DRIVE && syncState.isSignedIn ->
+                            syncState.accountEmail.ifBlank { "Google Drive" }
                         else -> null
                     },
                 ) { nav.push(SettingsRoute.DeltaSync) }

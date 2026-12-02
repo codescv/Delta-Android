@@ -80,7 +80,8 @@ data class AppPreferences(
     val gamepadMappings: Map<String, Map<String, Int>> = emptyMap(),
     /** SAF tree URIs linked via "Link ROM Folder…". */
     val linkedFolders: List<String> = emptyList(),
-    // Google Drive Save Sync.
+    // Cloud Save Sync (Google Drive / WebDAV).
+    val syncProvider: String = "googleDrive",
     val syncAutoEnabled: Boolean = true,
     val syncBatterySaves: Boolean = true,
     val syncSaveStates: Boolean = true,

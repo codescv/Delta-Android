@@ -56,6 +56,7 @@ import com.codescv.delta.i18n.str
 import com.codescv.delta.sync.ConflictChoice
 import com.codescv.delta.sync.SyncConflict
 import com.codescv.delta.sync.SyncConflictKind
+import com.codescv.delta.sync.SyncProvider
 import com.codescv.delta.ui.theme.DeltaColors
 import com.codescv.delta.ui.theme.DeltaType
 import kotlinx.coroutines.launch
@@ -73,6 +74,7 @@ fun SaveConflictDialog(
     resolvingConflictId: String?,
     onResolve: suspend (SyncConflict, ConflictChoice) -> Result<Unit>,
     onDismiss: () -> Unit,
+    provider: SyncProvider = SyncProvider.GOOGLE_DRIVE,
 ) {
     val conflict = conflicts.firstOrNull() ?: return
     val scope = rememberCoroutineScope()
@@ -187,7 +189,10 @@ fun SaveConflictDialog(
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = str(StrKey.CONFLICT_DESCRIPTION),
+                text = str(
+                    if (provider == SyncProvider.WEBDAV) StrKey.CONFLICT_DESCRIPTION_WEBDAV
+                    else StrKey.CONFLICT_DESCRIPTION,
+                ),
                 style = DeltaType.Footnote,
                 color = DeltaColors.SecondaryText,
                 lineHeight = 18.sp,
@@ -208,9 +213,9 @@ fun SaveConflictDialog(
 
             Spacer(Modifier.height(10.dp))
 
-            // Card 2: Google Drive
+            // Card 2: Cloud Provider
             ConflictSideCard(
-                title = "Google Drive",
+                title = provider.displayName,
                 icon = Icons.Outlined.Cloud,
                 accentColor = DeltaColors.BadgeBlue,
                 timestampMs = conflict.remoteMtimeMs,
@@ -296,7 +301,10 @@ fun SaveConflictDialog(
                         res.onSuccess {
                             resolvedInBatch++
                         }.onFailure { err ->
-                            actionError = err.message ?: strings[StrKey.CONFLICT_DOWNLOAD_FAILED]
+                            actionError = err.message ?: strings[
+                                if (provider == SyncProvider.WEBDAV) StrKey.CONFLICT_DOWNLOAD_FAILED_WEBDAV
+                                else StrKey.CONFLICT_DOWNLOAD_FAILED,
+                            ]
                         }
                     }
                 },
@@ -322,14 +330,24 @@ fun SaveConflictDialog(
                     Spacer(Modifier.width(10.dp))
                     Text(str(StrKey.CONFLICT_DOWNLOADING), style = DeltaType.Subheadline, fontWeight = FontWeight.SemiBold)
                 } else {
-                    Text(str(StrKey.CONFLICT_USE_GOOGLE_DRIVE), style = DeltaType.Subheadline, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        str(
+                            if (provider == SyncProvider.WEBDAV) StrKey.CONFLICT_USE_WEBDAV
+                            else StrKey.CONFLICT_USE_GOOGLE_DRIVE,
+                        ),
+                        style = DeltaType.Subheadline,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
 
             Spacer(Modifier.height(6.dp))
 
             Text(
-                text = str(StrKey.CONFLICT_BACKUP_NOTE),
+                text = str(
+                    if (provider == SyncProvider.WEBDAV) StrKey.CONFLICT_BACKUP_NOTE_WEBDAV
+                    else StrKey.CONFLICT_BACKUP_NOTE,
+                ),
                 style = DeltaType.Caption2,
                 color = DeltaColors.SystemGray,
                 modifier = Modifier.padding(horizontal = 4.dp),

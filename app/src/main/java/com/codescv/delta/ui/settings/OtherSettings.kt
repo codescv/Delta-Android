@@ -33,6 +33,8 @@ import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.NoteAdd
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -58,6 +60,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -73,9 +77,12 @@ import com.codescv.delta.settings.AppPreferences
 import com.codescv.delta.sync.CancellationIOException
 import com.codescv.delta.sync.ConflictPolicy
 import com.codescv.delta.sync.GoogleOAuthFlow
+import com.codescv.delta.sync.SyncProvider
+import com.codescv.delta.sync.WebDavDriveClient
 import com.codescv.delta.ui.components.FormDivider
 import com.codescv.delta.ui.components.FormRow
 import com.codescv.delta.ui.components.FormSection
+import com.codescv.delta.ui.components.FormSegmentedRow
 import com.codescv.delta.ui.components.FormToggleRow
 import com.codescv.delta.ui.theme.DeltaColors
 import com.codescv.delta.ui.theme.DeltaType
@@ -200,7 +207,12 @@ internal fun DeltaSyncSettings(prefs: AppPreferences, nav: SettingsNav) {
     val sync = container.sync
     val syncState by sync.uiState.collectAsState()
 
+    val activeProvider = syncState.provider
     var clientIdInput by remember(syncState.clientId) { mutableStateOf(syncState.clientId) }
+    var webDavUrlInput by remember(syncState.webDavServerUrl) { mutableStateOf(syncState.webDavServerUrl) }
+    var webDavUserInput by remember(syncState.webDavUsername) { mutableStateOf(syncState.webDavUsername) }
+    var webDavPasswordInput by remember { mutableStateOf("") }
+    var showWebDavPassword by remember { mutableStateOf(false) }
 
     // Debounce persisting OAuth Client ID off the main thread (avoids Keystore crypto per keystroke).
     val latestClientId by rememberUpdatedState(clientIdInput)
@@ -273,51 +285,438 @@ internal fun DeltaSyncSettings(prefs: AppPreferences, nav: SettingsNav) {
             }
         }
 
-        // 1. Google Drive connection status + Sign In / Sign Out
-        FormSection(header = "Google Drive") {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 56.dp)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
+        // 0. Sync Provider Switcher (Google Drive | WebDAV)
+        FormSection(header = str(StrKey.SYNC_PROVIDER_HEADER)) {
+            FormSegmentedRow(
+                title = null,
+                options = listOf(SyncProvider.GOOGLE_DRIVE.displayName, SyncProvider.WEBDAV.displayName),
+                selectedIndex = if (activeProvider == SyncProvider.WEBDAV) 1 else 0,
+                onSelect = { idx ->
+                    if (syncState.isTestingWebDav || syncState.resolvingConflictId != null) return@FormSegmentedRow
+                    val selected = if (idx == 1) SyncProvider.WEBDAV else SyncProvider.GOOGLE_DRIVE
+                    if (selected != activeProvider) {
+                        scope.launch { sync.setProvider(selected) }
+                    }
+                },
+            )
+        }
+
+        if (activeProvider == SyncProvider.GOOGLE_DRIVE) {
+            // 1. Google Drive connection status + Sign In / Sign Out
+            FormSection(header = "Google Drive") {
+                Row(
                     Modifier
-                        .size(10.dp)
-                        .clip(CircleShape)
-                        .background(if (syncState.isSignedIn) DeltaColors.BadgeGreen else DeltaColors.SystemGray),
-                )
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = if (syncState.isSignedIn) {
-                            syncState.accountName.ifBlank { strings[StrKey.SYNC_CONNECTED] }
-                        } else {
-                            strings[StrKey.SYNC_NOT_CONNECTED]
-                        },
-                        style = DeltaType.Body,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(if (syncState.isSignedIn) DeltaColors.BadgeGreen else DeltaColors.SystemGray),
                     )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = if (syncState.isSignedIn) {
+                                syncState.accountName.ifBlank { strings[StrKey.SYNC_CONNECTED] }
+                            } else {
+                                strings[StrKey.SYNC_NOT_CONNECTED]
+                            },
+                            style = DeltaType.Body,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (syncState.isSignedIn) {
+                                syncState.accountEmail.ifBlank { "Google Drive" }
+                            } else {
+                                strings[StrKey.SYNC_SIGN_IN_SUBTITLE]
+                            },
+                            style = DeltaType.Caption,
+                            color = DeltaColors.SystemGray,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                FormDivider()
+                when {
+                    syncState.isSigningIn -> {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = DeltaColors.Purple,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                str(StrKey.SYNC_COMPLETE_IN_BROWSER),
+                                style = DeltaType.Body,
+                                color = DeltaColors.SystemGray,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                str(StrKey.COMMON_CANCEL),
+                                style = DeltaType.Body,
+                                color = DestructiveRed,
+                                modifier = Modifier
+                                    .clickable { sync.cancelSignIn() }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    syncState.isSignedIn -> {
+                        ActionRow(
+                            title = str(StrKey.SYNC_SIGN_OUT),
+                            icon = Icons.AutoMirrored.Outlined.Logout,
+                            color = DestructiveRed,
+                            enabled = !syncState.isSyncing && syncState.resolvingConflictId == null,
+                        ) {
+                            scope.launch {
+                                sync.signOut()
+                                nav.message(strings[StrKey.SYNC_SIGNED_OUT_MSG])
+                            }
+                        }
+                    }
+                    else -> {
+                        ActionRow(
+                            title = str(StrKey.SYNC_SIGN_IN_GOOGLE),
+                            icon = Icons.Outlined.Cloud,
+                            color = DeltaColors.Purple,
+                        ) {
+                            val idToSave = clientIdInput.trim()
+                            if (idToSave.isBlank()) {
+                                nav.message(strings[StrKey.SYNC_ENTER_CLIENT_ID_FIRST])
+                                return@ActionRow
+                            }
+                            if (GoogleOAuthFlow.deriveRedirectUriOrNull(idToSave) == null) {
+                                nav.message(strings[StrKey.SYNC_CLIENT_ID_SUFFIX_ERR])
+                                return@ActionRow
+                            }
+                            // Run in process-wide ioScope so Activity recreation while the browser is open
+                            // neither drops the OAuth redirect nor loses the tokens.
+                            container.ioScope.launch {
+                                sync.saveOAuthConfig(idToSave)
+                                runCatching {
+                                    sync.signIn { authUrl ->
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        try {
+                                            context.applicationContext.startActivity(intent)
+                                        } catch (e: ActivityNotFoundException) {
+                                            throw IOException(DeltaI18n.tr(StrKey.SYNC_NO_BROWSER_ERR), e)
+                                        }
+                                    }
+                                }.onSuccess { info ->
+                                    val label = info.email.ifBlank { info.displayName.ifBlank { "Google Drive" } }
+                                    withContext(Dispatchers.Main) { nav.message(DeltaI18n.tr(StrKey.SYNC_CONNECTED_TO, label)) }
+                                }.onFailure { err ->
+                                    if (err !is CancellationIOException) {
+                                        withContext(Dispatchers.Main) {
+                                            nav.message(err.message ?: DeltaI18n.tr(StrKey.SYNC_SIGN_IN_FAILED))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!syncState.isSignedIn && syncState.lastError != null) {
+                    FormDivider()
                     Text(
-                        text = if (syncState.isSignedIn) {
-                            syncState.accountEmail.ifBlank { "Google Drive" }
-                        } else {
-                            strings[StrKey.SYNC_SIGN_IN_SUBTITLE]
-                        },
+                        text = syncState.lastError.orEmpty(),
                         style = DeltaType.Caption,
-                        color = DeltaColors.SystemGray,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                        color = DestructiveRed,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
                     )
                 }
             }
-            FormDivider()
-            when {
-                syncState.isSigningIn -> {
+
+            // 2. GCP OAuth Setup
+            val redirectPreview = GoogleOAuthFlow.deriveRedirectUriOrNull(clientIdInput)
+                ?: "com.googleusercontent.apps.<client-id-prefix>:/oauth2redirect"
+            FormSection(
+                header = str(StrKey.SYNC_GCP_OAUTH_HEADER),
+                footer = str(StrKey.SYNC_GCP_OAUTH_FOOTER, redirectPreview),
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    Text(str(StrKey.SYNC_OAUTH_CLIENT_ID_LABEL), style = DeltaType.Caption, color = DeltaColors.SystemGray)
+                    Spacer(Modifier.height(4.dp))
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                        if (clientIdInput.isEmpty()) {
+                            Text(
+                                "1234567890-abc.apps.googleusercontent.com",
+                                style = DeltaType.Body,
+                                color = Color(0xFF5A5A5F),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = clientIdInput,
+                            onValueChange = { v -> if (!syncState.isSignedIn) clientIdInput = v.trim() },
+                            readOnly = syncState.isSignedIn,
+                            singleLine = true,
+                            textStyle = DeltaType.Body.copy(
+                                color = if (syncState.isSignedIn) DeltaColors.SystemGray else Color.White,
+                            ),
+                            cursorBrush = SolidColor(DeltaColors.Purple),
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Ascii,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (syncState.isSignedIn) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            str(StrKey.SYNC_SIGN_OUT_TO_CHANGE_ID),
+                            style = DeltaType.Caption,
+                            color = DeltaColors.SystemGray,
+                        )
+                    }
+                }
+            }
+        } else {
+            // 1. WebDAV Connection Status
+            val webDavSubtitle = if (syncState.isWebDavConnected) {
+                val userPrefix = syncState.webDavUsername.trim().takeIf { it.isNotEmpty() }?.let { "$it · " }.orEmpty()
+                "$userPrefix${syncState.webDavServerUrl}"
+            } else {
+                strings[StrKey.SYNC_WEBDAV_SUBTITLE]
+            }
+            FormSection(header = "WebDAV") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(if (syncState.isWebDavConnected) DeltaColors.BadgeGreen else DeltaColors.SystemGray),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = if (syncState.isWebDavConnected) {
+                                strings[StrKey.SYNC_CONNECTED]
+                            } else {
+                                strings[StrKey.SYNC_NOT_CONNECTED]
+                            },
+                            style = DeltaType.Body,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = webDavSubtitle,
+                            style = DeltaType.Caption,
+                            color = DeltaColors.SystemGray,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (syncState.isWebDavConnected) {
+                    FormDivider()
+                    ActionRow(
+                        title = str(StrKey.SYNC_WEBDAV_DISCONNECT),
+                        icon = Icons.AutoMirrored.Outlined.Logout,
+                        color = DestructiveRed,
+                        enabled = !syncState.isSyncing && !syncState.isTestingWebDav && syncState.resolvingConflictId == null,
+                    ) {
+                        scope.launch {
+                            sync.disconnectWebDav()
+                            webDavPasswordInput = ""
+                            nav.message(strings[StrKey.SYNC_WEBDAV_DISCONNECTED_MSG])
+                        }
+                    }
+                }
+                if (!syncState.isWebDavConnected && syncState.lastError != null) {
+                    FormDivider()
+                    Text(
+                        text = syncState.lastError.orEmpty(),
+                        style = DeltaType.Caption,
+                        color = DestructiveRed,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    )
+                }
+            }
+
+            // 2. WebDAV Server Configuration
+            val webDavBusy = syncState.isTestingWebDav || syncState.isSyncing || syncState.resolvingConflictId != null
+            val sameServerAsSaved = syncState.webDavHasPassword &&
+                WebDavDriveClient.normalizeBaseUrl(webDavUrlInput) == WebDavDriveClient.normalizeBaseUrl(syncState.webDavServerUrl) &&
+                webDavUserInput.trim() == syncState.webDavUsername.trim()
+            FormSection(
+                header = str(StrKey.SYNC_WEBDAV_SERVER_HEADER),
+                footer = str(StrKey.SYNC_WEBDAV_SERVER_FOOTER),
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    Text(str(StrKey.SYNC_WEBDAV_URL_LABEL), style = DeltaType.Caption, color = DeltaColors.SystemGray)
+                    Spacer(Modifier.height(4.dp))
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                        if (webDavUrlInput.isEmpty()) {
+                            Text(
+                                "https://dav.example.com",
+                                style = DeltaType.Body,
+                                color = Color(0xFF5A5A5F),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = webDavUrlInput,
+                            onValueChange = { if (!webDavBusy) webDavUrlInput = it.trim() },
+                            readOnly = webDavBusy,
+                            singleLine = true,
+                            textStyle = DeltaType.Body.copy(
+                                color = if (webDavBusy) DeltaColors.SystemGray else Color.White,
+                            ),
+                            cursorBrush = SolidColor(DeltaColors.Purple),
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Uri,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                FormDivider()
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    Text(str(StrKey.SYNC_WEBDAV_USERNAME_LABEL), style = DeltaType.Caption, color = DeltaColors.SystemGray)
+                    Spacer(Modifier.height(4.dp))
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                        if (webDavUserInput.isEmpty()) {
+                            Text(
+                                str(StrKey.SYNC_WEBDAV_USERNAME_PLACEHOLDER),
+                                style = DeltaType.Body,
+                                color = Color(0xFF5A5A5F),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = webDavUserInput,
+                            onValueChange = { if (!webDavBusy) webDavUserInput = it },
+                            readOnly = webDavBusy,
+                            singleLine = true,
+                            textStyle = DeltaType.Body.copy(
+                                color = if (webDavBusy) DeltaColors.SystemGray else Color.White,
+                            ),
+                            cursorBrush = SolidColor(DeltaColors.Purple),
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Ascii,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                FormDivider()
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    Text(str(StrKey.SYNC_WEBDAV_PASSWORD_LABEL), style = DeltaType.Caption, color = DeltaColors.SystemGray)
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                            if (webDavPasswordInput.isEmpty()) {
+                                Text(
+                                    text = if (sameServerAsSaved) {
+                                        str(StrKey.SYNC_WEBDAV_PASSWORD_SAVED_PLACEHOLDER)
+                                    } else {
+                                        str(StrKey.SYNC_WEBDAV_PASSWORD_PLACEHOLDER)
+                                    },
+                                    style = DeltaType.Body,
+                                    color = Color(0xFF5A5A5F),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            BasicTextField(
+                                value = webDavPasswordInput,
+                                onValueChange = { if (!webDavBusy) webDavPasswordInput = it },
+                                readOnly = webDavBusy,
+                                singleLine = true,
+                                visualTransformation = if (showWebDavPassword) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                textStyle = DeltaType.Body.copy(
+                                    color = if (webDavBusy) DeltaColors.SystemGray else Color.White,
+                                ),
+                                cursorBrush = SolidColor(DeltaColors.Purple),
+                                keyboardOptions = KeyboardOptions(
+                                    capitalization = KeyboardCapitalization.None,
+                                    autoCorrectEnabled = false,
+                                    keyboardType = KeyboardType.Password,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Icon(
+                            imageVector = if (showWebDavPassword) {
+                                Icons.Outlined.VisibilityOff
+                            } else {
+                                Icons.Outlined.Visibility
+                            },
+                            contentDescription = str(
+                                if (showWebDavPassword) StrKey.SYNC_WEBDAV_HIDE_PASSWORD
+                                else StrKey.SYNC_WEBDAV_SHOW_PASSWORD,
+                            ),
+                            tint = DeltaColors.SystemGray,
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clickable { showWebDavPassword = !showWebDavPassword },
+                        )
+                    }
+                }
+                FormDivider()
+                if (syncState.isTestingWebDav) {
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -332,147 +731,56 @@ internal fun DeltaSyncSettings(prefs: AppPreferences, nav: SettingsNav) {
                         )
                         Spacer(Modifier.width(12.dp))
                         Text(
-                            str(StrKey.SYNC_COMPLETE_IN_BROWSER),
+                            str(StrKey.SYNC_WEBDAV_TESTING),
                             style = DeltaType.Body,
                             color = DeltaColors.SystemGray,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            str(StrKey.COMMON_CANCEL),
-                            style = DeltaType.Body,
-                            color = DestructiveRed,
-                            modifier = Modifier
-                                .clickable { sync.cancelSignIn() }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                     }
-                }
-                syncState.isSignedIn -> {
+                } else {
                     ActionRow(
-                        title = str(StrKey.SYNC_SIGN_OUT),
-                        icon = Icons.AutoMirrored.Outlined.Logout,
-                        color = DestructiveRed,
-                        enabled = !syncState.isSyncing && syncState.resolvingConflictId == null,
-                    ) {
-                        scope.launch {
-                            sync.signOut()
-                            nav.message(strings[StrKey.SYNC_SIGNED_OUT_MSG])
-                        }
-                    }
-                }
-                else -> {
-                    ActionRow(
-                        title = str(StrKey.SYNC_SIGN_IN_GOOGLE),
+                        title = str(
+                            if (syncState.isWebDavConnected) StrKey.SYNC_WEBDAV_TEST_AND_SAVE
+                            else StrKey.SYNC_WEBDAV_TEST_AND_CONNECT,
+                        ),
                         icon = Icons.Outlined.Cloud,
                         color = DeltaColors.Purple,
+                        enabled = !webDavBusy,
                     ) {
-                        val idToSave = clientIdInput.trim()
-                        if (idToSave.isBlank()) {
-                            nav.message(strings[StrKey.SYNC_ENTER_CLIENT_ID_FIRST])
+                        val url = webDavUrlInput.trim()
+                        if (!WebDavDriveClient.isValidBaseUrl(url)) {
+                            nav.message(strings[StrKey.SYNC_ERR_WEBDAV_INVALID_URL])
                             return@ActionRow
                         }
-                        if (GoogleOAuthFlow.deriveRedirectUriOrNull(idToSave) == null) {
-                            nav.message(strings[StrKey.SYNC_CLIENT_ID_SUFFIX_ERR])
-                            return@ActionRow
-                        }
-                        // Run in process-wide ioScope so Activity recreation while the browser is open
-                        // neither drops the OAuth redirect nor loses the tokens.
-                        container.ioScope.launch {
-                            sync.saveOAuthConfig(idToSave)
-                            runCatching {
-                                sync.signIn { authUrl ->
-                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    try {
-                                        context.applicationContext.startActivity(intent)
-                                    } catch (e: ActivityNotFoundException) {
-                                        throw IOException(DeltaI18n.tr(StrKey.SYNC_NO_BROWSER_ERR), e)
-                                    }
-                                }
-                            }.onSuccess { info ->
-                                val label = info.email.ifBlank { info.displayName.ifBlank { "Google Drive" } }
-                                withContext(Dispatchers.Main) { nav.message(DeltaI18n.tr(StrKey.SYNC_CONNECTED_TO, label)) }
+                        val user = webDavUserInput.trim()
+                        val pass = webDavPasswordInput
+                        scope.launch {
+                            val res = sync.testAndConnectWebDav(
+                                serverUrl = url,
+                                username = user,
+                                password = pass,
+                                reuseStoredPasswordIfBlank = sameServerAsSaved,
+                            )
+                            res.onSuccess {
+                                webDavPasswordInput = ""
+                                val host = WebDavDriveClient.hostDisplayLabel(url)
+                                nav.message(DeltaI18n.tr(StrKey.SYNC_CONNECTED_TO, host))
                             }.onFailure { err ->
-                                if (err !is CancellationIOException) {
-                                    withContext(Dispatchers.Main) {
-                                        nav.message(err.message ?: DeltaI18n.tr(StrKey.SYNC_SIGN_IN_FAILED))
-                                    }
-                                }
+                                nav.message(err.message ?: DeltaI18n.tr(StrKey.SYNC_WEBDAV_CONNECT_FAILED))
                             }
                         }
                     }
                 }
             }
-            if (!syncState.isSignedIn && syncState.lastError != null) {
-                FormDivider()
-                Text(
-                    text = syncState.lastError.orEmpty(),
-                    style = DeltaType.Caption,
-                    color = DestructiveRed,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                )
-            }
         }
 
-        // 2. GCP OAuth Setup
-        val redirectPreview = GoogleOAuthFlow.deriveRedirectUriOrNull(clientIdInput)
-            ?: "com.googleusercontent.apps.<client-id-prefix>:/oauth2redirect"
-        FormSection(
-            header = str(StrKey.SYNC_GCP_OAUTH_HEADER),
-            footer = str(StrKey.SYNC_GCP_OAUTH_FOOTER, redirectPreview),
-        ) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-            ) {
-                Text(str(StrKey.SYNC_OAUTH_CLIENT_ID_LABEL), style = DeltaType.Caption, color = DeltaColors.SystemGray)
-                Spacer(Modifier.height(4.dp))
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-                    if (clientIdInput.isEmpty()) {
-                        Text(
-                            "1234567890-abc.apps.googleusercontent.com",
-                            style = DeltaType.Body,
-                            color = Color(0xFF5A5A5F),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    BasicTextField(
-                        value = clientIdInput,
-                        onValueChange = { v -> if (!syncState.isSignedIn) clientIdInput = v.trim() },
-                        readOnly = syncState.isSignedIn,
-                        singleLine = true,
-                        textStyle = DeltaType.Body.copy(
-                            color = if (syncState.isSignedIn) DeltaColors.SystemGray else Color.White,
-                        ),
-                        cursorBrush = SolidColor(DeltaColors.Purple),
-                        keyboardOptions = KeyboardOptions(
-                            capitalization = KeyboardCapitalization.None,
-                            autoCorrectEnabled = false,
-                            keyboardType = KeyboardType.Ascii,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                if (syncState.isSignedIn) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        str(StrKey.SYNC_SIGN_OUT_TO_CHANGE_ID),
-                        style = DeltaType.Caption,
-                        color = DeltaColors.SystemGray,
-                    )
-                }
-            }
-        }
-
-        // 3. Sync Controls (visible when connected)
-        if (syncState.isSignedIn) {
+        // 3. Sync Controls (visible when the active provider is connected)
+        if (syncState.isActiveProviderConnected) {
             FormSection(
                 header = str(StrKey.SYNC_CONTROLS_HEADER),
-                footer = str(StrKey.SYNC_CONTROLS_FOOTER),
+                footer = str(
+                    if (activeProvider == SyncProvider.WEBDAV) StrKey.SYNC_CONTROLS_FOOTER_WEBDAV
+                    else StrKey.SYNC_CONTROLS_FOOTER,
+                ),
             ) {
                 Row(
                     Modifier
