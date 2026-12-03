@@ -60,8 +60,11 @@ class TransformedTouchMapper(val base: GamepadTouchMapper, val transform: Viewpo
  *   - [Placement.LEFT_RAIL]: the gutter is too narrow (GBA on 16:9, 4:3 tablets, side-by-side
  *     screens, wide cutouts): a rail of `leftInset + gap + button + gap` is reserved and the
  *     viewport is re-centered in the remaining width, scaled down (never up) only if it no
- *     longer fits. All screens share one [ViewportTransform], so their relative layout (NDS
- *     top/bottom, reversed screens) and touch mapping are preserved.
+ *     longer fits. Also used when a centered viewport would reach into the right safe inset.
+ *     All screens share one [ViewportTransform], so their relative layout (NDS top/bottom,
+ *     reversed screens) and touch mapping are preserved.
+ * - Short windows (safe height < full control) get a compact control with only the button;
+ *   degenerate windows with no room for the rail or the button fall back to DEFAULT.
  */
 object ControllerMenuLayout {
     /** Landscape menu control size and spacing, in dp. */
@@ -79,12 +82,15 @@ object ControllerMenuLayout {
         val transform: ViewportTransform,
         /** Menu control bounds in view pixels; null for [Placement.DEFAULT]. */
         val menuBounds: Box?,
+        /** The safe height is too short for the badge: [menuBounds] holds only the button. */
+        val compact: Boolean = false,
     )
 
     /**
      * @param width container width in pixels.
      * @param screens game screen rects from the skin layout, in pixels.
-     * @param menuWidth menu control width in pixels.
+     * @param menuWidth menu control width in pixels (= the round button's diameter).
+     * @param menuHeight full control height (badge + spacer + button) in pixels.
      * @param gap minimum clearance on both sides of the menu control, in pixels.
      */
     fun compute(
@@ -98,29 +104,35 @@ object ControllerMenuLayout {
         gap: Float,
     ): Result {
         val portrait = width <= height
-        if (portrait || controllerVisible || width <= 0f || height <= 0f) {
-            return Result(Placement.DEFAULT, screens, ViewportTransform.IDENTITY, null)
-        }
+        val none = Result(Placement.DEFAULT, screens, ViewportTransform.IDENTITY, null)
+        if (portrait || controllerVisible || width <= 0f || height <= 0f) return none
         val left = max(0f, insets.left)
         val right = max(0f, insets.right)
         val top = max(0f, insets.top)
         val bottom = max(0f, insets.bottom)
         val railEnd = left + gap + menuWidth + gap
+        // Whole-pixel game area [areaLeft, areaRight] right of the rail, so rounding never eats
+        // into the gap or the right safe inset.
+        val areaLeft = ceil(railEnd)
+        val areaRight = floor(width - right)
+        val areaWidth = areaRight - areaLeft
+        val safeTop = top
+        val safeBottom = height - bottom
+        val safeHeight = safeBottom - safeTop
+        // Degenerate window (tiny split-screen / PiP): no room for a rail next to a usable game
+        // area, or not even for the round button. Keep the default layout rather than crushing
+        // the game.
+        if (areaWidth < menuWidth || safeHeight < menuWidth) return none
 
-        val union = union(screens) ?: Box(railEnd, top, max(0f, width - railEnd - right), max(0f, height - top - bottom))
+        val union = union(screens) ?: Box(areaLeft, safeTop, areaWidth, safeHeight)
 
         val placement: Placement
         val transform: ViewportTransform
-        if (union.minX >= railEnd) {
+        if (union.minX >= railEnd && union.maxX <= width - right) {
             placement = Placement.LEFT_GUTTER
             transform = ViewportTransform.IDENTITY
         } else {
             placement = Placement.LEFT_RAIL
-            // Whole-pixel area [areaLeft, areaRight] so rounding never eats into the gap or the
-            // right safe inset.
-            val areaLeft = ceil(railEnd)
-            val areaRight = max(areaLeft + 1f, floor(width - right))
-            val areaWidth = areaRight - areaLeft
             val scale = if (union.width <= areaWidth) 1f else floor(areaWidth) / max(union.width, 1f)
             val newWidth = union.width * scale
             val newHeight = union.height * scale
@@ -129,14 +141,14 @@ object ControllerMenuLayout {
             transform = ViewportTransform(scale, x - union.x * scale, y - union.y * scale)
         }
         val placed = screens.map { transform.apply(it) }
-        val viewportLeft = union(placed)?.minX ?: railEnd
+        val viewportLeft = union(placed)?.minX ?: areaLeft
         // Centered in the gutter [left, viewportLeft]: ≥ gap from both edges.
         val menuX = (left + viewportLeft) / 2f - menuWidth / 2f
-        val safeTop = top
-        val safeBottom = max(safeTop, height - bottom)
-        val menuY = ((safeTop + safeBottom) / 2f - menuHeight / 2f)
-            .coerceIn(safeTop, max(safeTop, safeBottom - menuHeight))
-        return Result(placement, placed, transform, Box(menuX, menuY, menuWidth, menuHeight))
+        // Short windows drop the badge and keep only the round button (menuWidth square).
+        val compact = safeHeight < menuHeight
+        val h = if (compact) menuWidth else menuHeight
+        val menuY = ((safeTop + safeBottom) / 2f - h / 2f).coerceIn(safeTop, safeBottom - h)
+        return Result(placement, placed, transform, Box(menuX, menuY, menuWidth, h), compact)
     }
 
     fun union(boxes: List<Box>): Box? {

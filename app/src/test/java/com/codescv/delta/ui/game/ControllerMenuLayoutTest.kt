@@ -88,13 +88,15 @@ class ControllerMenuLayoutTest {
         assertTrue("$label top safe", menu.minY >= insets.top - 0.01f)
         assertTrue("$label bottom safe", menu.maxY <= d.height - insets.bottom + 0.01f)
         assertEquals("$label vertically centered", (insets.top + d.height - insets.bottom) / 2f, menu.midY, 1f)
+        assertTrue("$label full control fits", !r.compact)
+        assertEquals("$label height", ControllerMenuLayout.MENU_HEIGHT_DP * d.density, menu.height, 0.01f)
         assertEquals("$label screen count", input.size, r.screens.size)
         for (s in r.screens) {
             assertEquals("$label zero overlap", 0f, menu.intersection(s).area, 0f)
             assertTrue("$label menu strictly left of $s: $menu", menu.maxX <= s.minX)
             assertTrue("$label gap ${s.minX - menu.maxX}", s.minX - menu.maxX >= gap - 0.5f)
             // On screen and clear of the right cutout.
-            assertTrue("$label right edge $s", s.maxX <= d.width - insets.right + 0.01f || s.maxX <= input.maxOf { it.maxX } + 0.01f)
+            assertTrue("$label right safe edge $s", s.maxX <= d.width - insets.right + 0.01f)
             assertTrue("$label inside vertically $s", s.minY >= -0.01f && s.maxY <= d.height + 0.01f)
         }
         if (r.placement == Placement.LEFT_GUTTER) {
@@ -306,6 +308,90 @@ class ControllerMenuLayoutTest {
             e.pointerX?.let { assertEquals(it, a.pointerX!!, 1e-4f) }
             e.pointerY?.let { assertEquals(it, a.pointerY!!, 1e-4f) }
         }
+    }
+
+    @Test
+    fun gutterThatReachesIntoRightInsetUsesRail() {
+        val d = Device("16:9 small", 1280f, 720f, 2f)
+        val game = Box(160f, 0f, 960f, 720f) // centered 4:3, minX 160 ≥ railEnd 152
+        val insets = SafeInsets(right = 200f)
+        val r = compute(d, listOf(game), insets)
+        assertEquals(Placement.LEFT_RAIL, r.placement)
+        assertMenuClear("right inset", d, insets, listOf(game), r)
+        assertTrue(r.screens.single().maxX <= 1080f)
+    }
+
+    @Test
+    fun degenerateNarrowWindowsFallBackInsteadOfCrushingGame() {
+        for ((d, insets) in listOf(
+            Device("tiny", 300f, 200f, 3f) to SafeInsets(left = 40f, right = 40f), // railEnd 268 > 260
+            Device("tiny2", 200f, 150f, 3f) to SafeInsets.ZERO, // railEnd 228 > 200
+            Device("narrow area", 400f, 300f, 3f) to SafeInsets.ZERO, // area 172 px ≥ 156 px button: usable
+        )) {
+            val game = DeltaSkinLayout.aspectFit(SizeF(240f, 160f), Box(0f, 0f, d.width, d.height))
+            val r = compute(d, listOf(game), insets)
+            val area = kotlin.math.floor(d.width - insets.right) - kotlin.math.ceil(insets.left + 76f * d.density)
+            if (area < 52f * d.density) {
+                assertEquals(d.name, Placement.DEFAULT, r.placement)
+                assertSame(d.name, r.screens.first(), game)
+                assertNull(d.name, r.menuBounds)
+            } else {
+                // Still usable: game keeps a real size and stays on screen, right of the menu.
+                val s = r.screens.single()
+                assertTrue(d.name, s.width >= 52f * d.density - 1f)
+                assertTrue(d.name, s.maxX <= d.width - insets.right + 0.01f)
+                assertTrue(d.name, r.menuBounds!!.maxX <= s.minX)
+            }
+        }
+    }
+
+    @Test
+    fun noWindowEverProducesASliverOrOffscreenViewport() {
+        for (w in 160..2400 step 37) for (hFrac in listOf(0.3f, 0.45f, 0.6f, 0.8f, 0.95f)) {
+            val h = w * hFrac
+            for (density in listOf(1f, 2f, 3f)) for (insets in listOf(SafeInsets.ZERO, SafeInsets(left = 30f * density, right = 20f * density))) {
+                val d = Device("w$w h$h d$density", w.toFloat(), h, density)
+                val game = DeltaSkinLayout.aspectFit(SizeF(256f, 224f), Box(0f, 0f, d.width, d.height))
+                val r = compute(d, listOf(game), insets)
+                if (r.placement == Placement.DEFAULT) {
+                    assertSame(game, r.screens.single())
+                    continue
+                }
+                val s = r.screens.single()
+                val menu = r.menuBounds!!
+                assertTrue(d.name, s.width >= 52f * density - 1f)
+                assertTrue(d.name, s.minX >= menu.maxX)
+                assertTrue(d.name, s.maxX <= d.width - insets.right + 0.01f)
+                assertTrue(d.name, menu.minX >= insets.left)
+                assertTrue(d.name, menu.minY >= insets.top - 0.01f && menu.maxY <= d.height - insets.bottom + 0.01f)
+                assertEquals(d.name, 0f, menu.intersection(s).area, 0f)
+            }
+        }
+    }
+
+    @Test
+    fun shortWindowUsesCompactButtonInsideSafeArea() {
+        // Split-screen landscape: 73 dp tall (< 84 dp full control, ≥ 52 dp button).
+        val d = Device("split", 1200f, 220f, 3f)
+        val game = DeltaSkinLayout.aspectFit(SizeF(240f, 160f), Box(0f, 0f, d.width, d.height))
+        val r = compute(d, listOf(game), SafeInsets.ZERO)
+        assertTrue(r.compact)
+        val menu = r.menuBounds!!
+        assertEquals(52f * 3f, menu.height, 0.01f)
+        assertEquals(menu.width, menu.height, 0.01f)
+        assertTrue(menu.minY >= 0f && menu.maxY <= d.height)
+        assertEquals(d.height / 2f, menu.midY, 0.01f)
+
+        // Bars eat into the height: 360 px − 72 − 72 = 216 px = 72 dp.
+        val bars = SafeInsets(top = 72f, bottom = 72f)
+        val r2 = compute(Device("bars", 1280f, 360f, 3f), listOf(Box(400f, 0f, 480f, 360f)), bars)
+        assertTrue(r2.compact)
+        assertTrue(r2.menuBounds!!.minY >= 72f && r2.menuBounds!!.maxY <= 288f)
+
+        // Shorter than the button itself: default layout.
+        val r3 = compute(Device("pip", 600f, 140f, 3f), listOf(Box(195f, 0f, 210f, 140f)), SafeInsets.ZERO)
+        assertEquals(Placement.DEFAULT, r3.placement)
+        assertNull(r3.menuBounds)
     }
 
     @Test

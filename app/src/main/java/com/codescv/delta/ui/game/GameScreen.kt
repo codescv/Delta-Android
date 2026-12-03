@@ -17,10 +17,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Spacer
@@ -615,13 +615,15 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
 
         // Session toast capsule centered at (midX, screen.maxY − 22).
         val message = ui.message
+        // Follow the viewport when the left rail shifted it; otherwise centered as before.
+        val toastX = if (menuLayout.placement == ControllerMenuLayout.Placement.LEFT_RAIL) screen.midX else widthPx / 2f
         if (message != null && !ui.menuVisible) {
             Text(
                 message,
                 style = DeltaType.Footnote.copy(fontWeight = FontWeight.SemiBold),
                 color = Color.White,
                 modifier = Modifier
-                    .centeredAt(widthPx / 2f, screen.maxY - with(density) { 22.dp.toPx() })
+                    .centeredAt(toastX, screen.maxY - with(density) { 22.dp.toPx() })
                     .clip(CircleShape)
                     .background(Color(0xD92B2B2B))
                     .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -634,6 +636,7 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
             // Landscape: compact controller badge + Menu button in the left rail.
             LandscapeControllerMenu(
                 bounds = menuBounds,
+                compact = menuLayout.compact,
                 controllerName = ui.gamepadName ?: str(StrKey.GAME_CONTROLLER_CONNECTED),
                 menuLabel = str(StrKey.GAME_DELTA_MENU),
                 onClick = { openMenu() },
@@ -682,7 +685,7 @@ private fun FrozenScreens(frame: ImageBitmap, quads: List<ScreenQuad>, filter: V
         val d = q.dest
         Box(
             Modifier
-                .offset { IntOffset(d.x.toInt(), d.y.toInt()) }
+                .absoluteOffset { IntOffset(d.x.toInt(), d.y.toInt()) }
                 .size(with(density) { d.width.toDp() }, with(density) { d.height.toDp() })
                 .clip(RectangleShape),
         ) {
@@ -727,27 +730,36 @@ private fun isSilenced(context: Context, prefs: AppPreferences): Boolean {
 
 /**
  * Landscape controller overlay: gamepad badge above a round purple Menu button (pause-menu
- * circle-button style), filling [bounds] (view pixels) from [ControllerMenuLayout].
+ * circle-button style), filling [bounds] (absolute view pixels, never RTL-mirrored) from
+ * [ControllerMenuLayout]; [compact] shows only the button.
  */
 @Composable
-private fun LandscapeControllerMenu(bounds: SkinBox, controllerName: String, menuLabel: String, onClick: () -> Unit) {
+private fun LandscapeControllerMenu(
+    bounds: SkinBox,
+    compact: Boolean,
+    controllerName: String,
+    menuLabel: String,
+    onClick: () -> Unit,
+) {
     val density = LocalDensity.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     Column(
         Modifier
-            .offset { IntOffset(bounds.x.roundToInt(), bounds.y.roundToInt()) }
+            .absoluteOffset { IntOffset(bounds.x.roundToInt(), bounds.y.roundToInt()) }
             .size(with(density) { bounds.width.toDp() }, with(density) { bounds.height.toDp() }),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Icon(
-            Icons.Filled.SportsEsports,
-            contentDescription = controllerName,
-            tint = DeltaColors.Purple,
-            modifier = Modifier.size(24.dp),
-        )
-        Spacer(Modifier.height(8.dp))
+        if (!compact) {
+            Icon(
+                Icons.Filled.SportsEsports,
+                contentDescription = controllerName,
+                tint = DeltaColors.Purple,
+                modifier = Modifier.size(24.dp),
+            )
+            Spacer(Modifier.height(8.dp))
+        }
         Box(
             Modifier
                 .size(52.dp)
