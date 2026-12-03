@@ -9,15 +9,24 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -36,6 +45,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
@@ -45,6 +56,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -95,6 +109,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import com.codescv.delta.skins.Box as SkinBox
 
 /** The controller skin active for the current orientation. */
@@ -421,6 +436,31 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
                 topInset, controllerVisible, thumbRadius, reverse,
             )
         }
+        // Landscape + physical controller: Menu button in a left rail that never covers the game.
+        val layoutDirection = LocalLayoutDirection.current
+        val safeDrawing = WindowInsets.safeDrawing
+        val safeInsets = SafeInsets(
+            left = safeDrawing.getLeft(density, layoutDirection).toFloat(),
+            top = safeDrawing.getTop(density).toFloat(),
+            right = safeDrawing.getRight(density, layoutDirection).toFloat(),
+            bottom = safeDrawing.getBottom(density).toFloat(),
+        )
+        val menuLayout = remember(skin, widthPx, heightPx, controllerVisible, safeInsets, density.density) {
+            with(density) {
+                ControllerMenuLayout.compute(
+                    widthPx, heightPx, controllerVisible, skin.quads.map { it.dest }, safeInsets,
+                    menuWidth = ControllerMenuLayout.MENU_WIDTH_DP.dp.toPx(),
+                    menuHeight = ControllerMenuLayout.MENU_HEIGHT_DP.dp.toPx(),
+                    gap = ControllerMenuLayout.GAP_DP.dp.toPx(),
+                )
+            }
+        }
+        val quads = remember(skin, menuLayout) {
+            if (menuLayout.transform.isIdentity) skin.quads else skin.quads.map { it.copy(dest = menuLayout.transform.apply(it.dest)) }
+        }
+        val touchMapper = remember(skin, menuLayout) {
+            if (menuLayout.transform.isIdentity) skin.mapper else TransformedTouchMapper(skin.mapper, menuLayout.transform)
+        }
         val filter = VideoFilter.fromRaw(prefs.filter)
         // Skin Debugging (experimental) draws item hit boxes, like iOS showHitBoxes.
         val showHitBoxes = prefs.isExperimentalEnabled("skinDebugging")
@@ -433,7 +473,7 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
         if (!gpu) glView[0] = null
         Box(Modifier.fillMaxSize().then(blurModifier)) {
             if (!gpu && ui.frozenFrame == null) {
-                SoftwareGameScreens(session, skin.quads, filter, ui.frameTick)
+                SoftwareGameScreens(session, quads, filter, ui.frameTick)
             }
             if (gpu) AndroidView(
                 factory = { ctx ->
@@ -444,7 +484,7 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
                 },
                 modifier = Modifier.fillMaxSize(),
                 update = { v ->
-                    v.renderer.quads = skin.quads
+                    v.renderer.quads = quads
                     v.renderer.filter = filter
                     v.renderer.integerScaling = prefs.integerScaling
                     v.renderer.session = session
@@ -452,7 +492,7 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
                     v.requestRender()
                 },
             )
-            ui.frozenFrame?.let { frame -> FrozenScreens(frame, skin.quads, filter) }
+            ui.frozenFrame?.let { frame -> FrozenScreens(frame, quads, filter) }
 
             when (skin) {
                 is ActiveSkin.Official -> DeltaSkinArtwork(
@@ -467,7 +507,9 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
                     showHitBoxes = showHitBoxes,
                     touches = if (showTouches) ui.touches else emptyList(),
                 )
-                is ActiveSkin.Procedural -> ProceduralSkinArtwork(
+                // Landscape procedural skins only draw translucent controls; hide them (like
+                // official skins) while a controller has the touch surface turned off.
+                is ActiveSkin.Procedural -> if (controllerVisible || portrait) ProceduralSkinArtwork(
                     layout = skin.layout,
                     optionId = skin.optionId,
                     system = rom.system,
@@ -541,7 +583,7 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
                 },
                 modifier = Modifier.fillMaxSize(),
                 update = { surface ->
-                    surface.mapper = skin.mapper
+                    surface.mapper = touchMapper
                     surface.tracker.hasStartSelect = rom.system.gamepadLayout.hasStartSelect
                     haptics[0]?.apply {
                         enabled = prefs.haptics
@@ -553,7 +595,7 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
             )
         }
 
-        val screen = skin.quads.firstOrNull()?.dest ?: SkinBox(0f, 0f, widthPx, heightPx)
+        val screen = quads.firstOrNull()?.dest ?: SkinBox(0f, 0f, widthPx, heightPx)
 
         // Fast-forward HUD "▶▶ 2×" centered at (screen.maxX − 34, screen.minY + 16).
         if (ui.fastForwardActive && !ui.menuVisible) {
@@ -587,7 +629,16 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
         }
 
         // Controller badge when touch controls are hidden by a connected gamepad.
-        if (!controllerVisible && !ui.menuVisible) {
+        val menuBounds = menuLayout.menuBounds
+        if (!controllerVisible && !ui.menuVisible && menuBounds != null) {
+            // Landscape: compact controller badge + Menu button in the left rail.
+            LandscapeControllerMenu(
+                bounds = menuBounds,
+                controllerName = ui.gamepadName ?: str(StrKey.GAME_CONTROLLER_CONNECTED),
+                menuLabel = str(StrKey.GAME_DELTA_MENU),
+                onClick = { openMenu() },
+            )
+        } else if (!controllerVisible && !ui.menuVisible) {
             Column(
                 Modifier.centeredAt(widthPx / 2f, heightPx * 0.85f),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -672,4 +723,43 @@ private fun isSilenced(context: Context, prefs: AppPreferences): Boolean {
     if (!prefs.respectSilentMode) return false
     val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     return am.ringerMode != AudioManager.RINGER_MODE_NORMAL
+}
+
+/**
+ * Landscape controller overlay: gamepad badge above a round purple Menu button (pause-menu
+ * circle-button style), filling [bounds] (view pixels) from [ControllerMenuLayout].
+ */
+@Composable
+private fun LandscapeControllerMenu(bounds: SkinBox, controllerName: String, menuLabel: String, onClick: () -> Unit) {
+    val density = LocalDensity.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    Column(
+        Modifier
+            .offset { IntOffset(bounds.x.roundToInt(), bounds.y.roundToInt()) }
+            .size(with(density) { bounds.width.toDp() }, with(density) { bounds.height.toDp() }),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            Icons.Filled.SportsEsports,
+            contentDescription = controllerName,
+            tint = DeltaColors.Purple,
+            modifier = Modifier.size(24.dp),
+        )
+        Spacer(Modifier.height(8.dp))
+        Box(
+            Modifier
+                .size(52.dp)
+                .scale(if (pressed) 0.94f else 1f)
+                .shadow(8.dp, CircleShape)
+                .clip(CircleShape)
+                .background(DeltaColors.PlayPurple)
+                .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                .semantics { contentDescription = menuLabel },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Filled.Menu, contentDescription = null, tint = Color.White, modifier = Modifier.size(26.dp))
+        }
+    }
 }

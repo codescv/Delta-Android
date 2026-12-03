@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Version 2.0.5 tracked the iOS Delta release this port is based on; later
 versions are Android-only updates.
 
+## [2.3.1] - 2026-12-03
+
+### Fixed
+
+- **Landscape + physical controller: Menu button no longer covers the game**: When a gamepad hides the touch controls in landscape, the Delta Menu button (with a compact controller badge) now sits on the left side of the screen, vertically centered and clear of any left display cutout. If the letterbox next to the game is too narrow (e.g. GBA on 16:9 phones, 4:3 tablets, large cutouts), a left rail is reserved and the game viewport is re-centered (and only scaled down if needed) so the button never overlaps the game screen(s). Portrait and touch-skin layouts are unchanged.
+
 ## [2.2.0] - 2026-11-26
 
 ### Added
