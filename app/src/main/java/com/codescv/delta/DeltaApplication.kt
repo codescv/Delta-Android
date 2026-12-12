@@ -2,6 +2,8 @@ package com.codescv.delta
 
 import android.app.Application
 import android.os.Build
+import com.codescv.delta.diag.CrashLogRecorder
+import com.codescv.delta.diag.DeltaDiagLog
 import com.codescv.delta.i18n.AppLanguage
 import com.codescv.delta.i18n.DeltaI18n
 import com.codescv.delta.library.CoverArtFetcher
@@ -67,6 +69,8 @@ class DeltaApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashLogRecorder.install(this)
+        DeltaDiagLog.log("APP", "launch v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) sdk=${Build.VERSION.SDK_INT}")
         instance = this
         container = AppContainer(this)
         DeltaI18n.applyPreference(AppLanguage.fromRaw(container.preferences.value.language))

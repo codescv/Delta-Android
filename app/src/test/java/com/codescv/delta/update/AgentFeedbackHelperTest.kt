@@ -177,6 +177,33 @@ class AgentFeedbackHelperTest {
             withoutAttachment,
             AgentFeedbackHelper.formatEmailBody(summary = "S", details = "", versionName = "2.0.6", versionCode = 20006),
         )
+
+        val withImageAndLog =
+            AgentFeedbackHelper.formatEmailBody(
+                summary = "Crash",
+                details = "Steps",
+                versionName = "2.3.2",
+                versionCode = 20302,
+                attachmentName = "crash.png",
+                diagnosticLogName = "delta-android-diag-20261212-090000.txt",
+            )
+        assertEquals(
+            "Steps\n\nAttachment: crash.png\nDiagnostic Log: delta-android-diag-20261212-090000.txt\n\n---\nApp: Delta-Android v2.3.2 (20302)",
+            withImageAndLog,
+        )
+
+        val logOnly =
+            AgentFeedbackHelper.formatEmailBody(
+                summary = "Audio",
+                details = "Crackle",
+                versionName = "2.3.2",
+                versionCode = 20302,
+                diagnosticLogName = "delta-android-diag-20261212-090000.txt",
+            )
+        assertEquals(
+            "Crackle\n\nDiagnostic Log: delta-android-diag-20261212-090000.txt\n\n---\nApp: Delta-Android v2.3.2 (20302)",
+            logOnly,
+        )
     }
 
     @Test

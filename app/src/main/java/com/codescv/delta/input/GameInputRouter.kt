@@ -3,6 +3,7 @@ package com.codescv.delta.input
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import com.codescv.delta.diag.DeltaDiagLog
 import com.codescv.delta.model.VirtualButton
 import kotlin.math.abs
 
@@ -36,10 +37,12 @@ object GameInputRouter {
 
     fun deviceRemoved(deviceId: Int) {
         playerOrder.remove(deviceId)
+        DeltaDiagLog.log("INPUT", "gamepad removed deviceId=$deviceId active=${playerOrder.size}")
         handler?.onGamepadConnectionChanged()
     }
 
     fun deviceAdded() {
+        DeltaDiagLog.log("INPUT", "gamepad added")
         handler?.onGamepadConnectionChanged()
     }
 

@@ -9,6 +9,7 @@ import android.os.Looper
 import android.os.Process
 import android.util.Log
 import com.codescv.delta.cheats.CheatCode
+import com.codescv.delta.diag.DeltaDiagLog
 import com.codescv.delta.i18n.DeltaI18n
 import com.codescv.delta.i18n.StrKey
 import com.codescv.delta.library.RomEntry
@@ -130,6 +131,7 @@ class EmulatorSession(
             for ((k, v) in defaultCoreOptions(system) + coreOptions) NativeBridge.nativeSetOption(handle, k, v)
             val err = NativeBridge.nativeLoadGame(handle, rom.path)
             if (err != null) {
+                DeltaDiagLog.log("CORE", "loadGame failed core=$coreId system=${rom.systemId}: $err")
                 NativeBridge.nativeDestroy(handle)
                 handle = 0
                 throw IllegalStateException(DeltaI18n.tr(StrKey.EMU_CANNOT_START, rom.title, err))
@@ -137,9 +139,15 @@ class EmulatorSession(
             val info = NativeBridge.nativeCoreInfo(handle)
             libraryName = info[0] ?: ""
             libraryVersion = info[1] ?: ""
+            DeltaDiagLog.log("CORE", "loaded core=$coreId ($libraryName $libraryVersion) system=${rom.systemId}")
             refreshGeometry()
             saves.readSaveRam(rom)?.let { sram ->
-                if (NativeBridge.nativeLoadSaveRam(handle, sram) == null) lastPersistedSram = sram
+                val sramErr = NativeBridge.nativeLoadSaveRam(handle, sram)
+                if (sramErr == null) {
+                    lastPersistedSram = sram
+                } else {
+                    DeltaDiagLog.log("SAVE", "loadSaveRam failed system=${rom.systemId}: $sramErr")
+                }
             }
             if (resumeStateId != null) loadState(resumeStateId, quiet = true)
             applyCheats(cheats, quiet = true)
@@ -150,6 +158,7 @@ class EmulatorSession(
             startEmulationThread()
             startAudioThread()
         } catch (t: Throwable) {
+            DeltaDiagLog.log("CORE", "start failed core=$coreId system=${rom.systemId}: ${t.javaClass.simpleName}: ${t.message}")
             if (handle != 0L) {
                 runCatching { NativeBridge.nativeDestroy(handle) }
                 handle = 0
@@ -366,6 +375,7 @@ class EmulatorSession(
             }
         }
         saves.markRunning(rom, false)
+        DeltaDiagLog.log("CORE", "unloaded core=$coreId system=${rom.systemId}")
     }
 
     fun reset() {
@@ -507,6 +517,7 @@ class EmulatorSession(
             saves.writeSaveRam(sram, rom)
             lastPersistedSram = sram
         } catch (e: Exception) {
+            DeltaDiagLog.log("SAVE", "writeSaveRam failed system=${rom.systemId}: ${e.javaClass.simpleName}: ${e.message}")
             message(DeltaI18n.tr(StrKey.EMU_COULD_NOT_WRITE_SAVE, e.message ?: e.toString()))
         }
     }
@@ -517,9 +528,11 @@ class EmulatorSession(
                 ?: throw IllegalStateException(DeltaI18n.tr(StrKey.EMU_CORE_NO_STATES))
             val header = SaveStateHeader(coreId, rom.systemId, rom.crc32 ?: 0, System.currentTimeMillis() / 1000.0)
             val info = saves.writeState(rom, payload, header, screenshotPng(320), type, id = id, name = name)
+            DeltaDiagLog.log("SAVE", "saveState ok type=${type.name} core=$coreId bytes=${payload.size}")
             if (!quiet) message(DeltaI18n.tr(StrKey.EMU_SAVED_STATE))
             info
         } catch (e: Exception) {
+            DeltaDiagLog.log("SAVE", "saveState failed type=${type.name} core=$coreId: ${e.javaClass.simpleName}: ${e.message}")
             if (!quiet) message(DeltaI18n.tr(StrKey.EMU_SAVE_FAILED, e.message ?: e.toString()))
             null
         }
@@ -533,9 +546,11 @@ class EmulatorSession(
             }
             val err = coreLock.withLock { NativeBridge.nativeLoadState(handle, payload) }
             if (err != null) throw IllegalStateException(err)
+            DeltaDiagLog.log("SAVE", "loadState ok core=$coreId bytes=${payload.size}")
             if (!quiet) message(DeltaI18n.tr(StrKey.EMU_LOADED_STATE))
             true
         } catch (e: Exception) {
+            DeltaDiagLog.log("SAVE", "loadState failed core=$coreId: ${e.javaClass.simpleName}: ${e.message}")
             if (!quiet) message(DeltaI18n.tr(StrKey.EMU_LOAD_FAILED, e.message ?: e.toString()))
             false
         }

@@ -1,6 +1,7 @@
 package com.codescv.delta.sync
 
 import com.codescv.delta.BuildConfig
+import com.codescv.delta.diag.DeltaDiagLog
 import com.codescv.delta.i18n.DeltaI18n
 import com.codescv.delta.i18n.StrKey
 import com.codescv.delta.library.RomEntry
@@ -661,6 +662,7 @@ class GoogleDriveSyncManager(
             Result.failure(stale)
         } catch (e: Exception) {
             val msg = redactSecrets(e.message ?: e.javaClass.simpleName, extraSecrets)
+            DeltaDiagLog.log("SYNC", "error provider=${provider.name}: $msg")
             if (authGeneration.get() == gen) {
                 _uiState.update { it.copy(resolvingConflictId = null, lastError = msg) }
             }
@@ -757,6 +759,7 @@ class GoogleDriveSyncManager(
             }
         }
 
+        DeltaDiagLog.log("SYNC", "start provider=${provider.name}")
         _uiState.update {
             it.copy(
                 isSyncing = true,
@@ -802,6 +805,11 @@ class GoogleDriveSyncManager(
                 runCatching { onLocalFilesUpdated() }
             }
             lastAutoSyncAtMs = clock.nowMs()
+            DeltaDiagLog.log(
+                "SYNC",
+                "done provider=${provider.name} up=${result.uploaded} down=${result.downloaded} " +
+                    "conflicts=${result.pendingConflicts.size} errors=${result.errors.size}",
+            )
             _uiState.update {
                 it.copy(
                     isSyncing = false,
@@ -821,6 +829,7 @@ class GoogleDriveSyncManager(
             throw ce
         } catch (authErr: GDriveAuthException) {
             val msg = redactSecrets(authErr.message ?: DeltaI18n.tr(StrKey.SYNC_ERR_AUTH_REQUIRED), extraSecrets)
+            DeltaDiagLog.log("SYNC", "auth error provider=${provider.name}: $msg")
             if (authGeneration.get() == gen) {
                 _uiState.update {
                     it.copy(
@@ -833,6 +842,7 @@ class GoogleDriveSyncManager(
             SyncResult(errors = listOf(msg), syncedAtMs = clock.nowMs())
         } catch (e: Exception) {
             val msg = redactSecrets(e.message ?: e.javaClass.simpleName, extraSecrets)
+            DeltaDiagLog.log("SYNC", "error provider=${provider.name}: $msg")
             if (authGeneration.get() == gen) {
                 _uiState.update {
                     it.copy(

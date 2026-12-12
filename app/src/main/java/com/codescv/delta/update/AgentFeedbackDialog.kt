@@ -16,11 +16,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -33,6 +36,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.codescv.delta.BuildConfig
 import com.codescv.delta.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun AgentFeedbackDialog(
@@ -42,6 +48,7 @@ fun AgentFeedbackDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     var emailInput by rememberSaveable { mutableStateOf(initialEmail) }
     // Baseline used to decide whether "save email" is offered. It follows initialEmail (which the caller updates
@@ -55,6 +62,8 @@ fun AgentFeedbackDialog(
     var summaryError by rememberSaveable { mutableStateOf(false) }
     var attachedImageUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     var attachedImageName by rememberSaveable { mutableStateOf<String?>(null) }
+    var includeDiagnosticLogs by rememberSaveable { mutableStateOf(true) }
+    var sending by remember { mutableStateOf(false) }
 
     val imagePickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
@@ -188,17 +197,43 @@ fun AgentFeedbackDialog(
                                 attachedImageUri = null
                                 attachedImageName = null
                             },
+                            enabled = !sending,
                         ) {
                             Text(text = "✕ " + stringResource(id = R.string.agent_feedback_remove_image))
                         }
                     }
                 }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(id = R.string.agent_feedback_include_logs),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = stringResource(id = R.string.agent_feedback_include_logs_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = includeDiagnosticLogs,
+                        onCheckedChange = { includeDiagnosticLogs = it },
+                        enabled = !sending,
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
+                enabled = !sending,
                 onClick = {
                     val validEmail = AgentFeedbackHelper.isValidEmail(normalizedEmail)
+                    // Toggling diagnostic logs ON never bypasses the content gate (title, description, or image).
                     val hasContent =
                         summaryInput.isNotBlank() || detailsInput.isNotBlank() || attachedImageUri != null
                     emailError = !validEmail
@@ -209,22 +244,67 @@ fun AgentFeedbackDialog(
                         lastSavedEmail = normalizedEmail
                         onEmailSaved(normalizedEmail)
                     }
-                    val launched =
-                        AgentFeedbackHelper.launchFeedbackEmail(
-                            context = context,
-                            email = normalizedEmail,
-                            summary = effectiveSummary,
-                            details = detailsInput,
-                            versionName = currentVersion,
-                            attachmentUri = attachedImageUri,
-                            attachmentName = attachedImageName,
-                        )
-                    if (launched) {
-                        onDismiss()
+                    val imageUriSnapshot = attachedImageUri
+                    val imageNameSnapshot = attachedImageName
+                    val attachLogsSnapshot = includeDiagnosticLogs
+                    val summarySnapshot = effectiveSummary
+                    val detailsSnapshot = detailsInput
+                    val emailSnapshot = normalizedEmail
+                    if (imageUriSnapshot == null && !attachLogsSnapshot) {
+                        val launched =
+                            AgentFeedbackHelper.launchFeedbackEmail(
+                                context = context,
+                                email = emailSnapshot,
+                                summary = summarySnapshot,
+                                details = detailsSnapshot,
+                                versionName = currentVersion,
+                            )
+                        if (launched) {
+                            onDismiss()
+                        }
+                        return@Button
+                    }
+                    sending = true
+                    scope.launch {
+                        val prepared =
+                            withContext(Dispatchers.IO) {
+                                AgentFeedbackHelper.prepareFeedbackAttachments(
+                                    context = context,
+                                    summary = summarySnapshot,
+                                    details = detailsSnapshot,
+                                    versionName = currentVersion,
+                                    attachmentUri = imageUriSnapshot,
+                                    attachmentName = imageNameSnapshot,
+                                    includeDiagnosticLogs = attachLogsSnapshot,
+                                )
+                            }
+                        sending = false
+                        val launched =
+                            AgentFeedbackHelper.launchFeedbackEmail(
+                                context = context,
+                                email = emailSnapshot,
+                                summary = summarySnapshot,
+                                details = detailsSnapshot,
+                                versionName = currentVersion,
+                                preparedAttachments = prepared,
+                            )
+                        if (launched) {
+                            onDismiss()
+                        }
                     }
                 },
             ) {
-                Text(text = stringResource(id = R.string.agent_feedback_action_send))
+                Text(
+                    text =
+                        stringResource(
+                            id =
+                                if (sending) {
+                                    R.string.agent_feedback_preparing
+                                } else {
+                                    R.string.agent_feedback_action_send
+                                },
+                        ),
+                )
             }
         },
         dismissButton = {

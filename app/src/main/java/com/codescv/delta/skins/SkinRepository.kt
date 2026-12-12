@@ -9,6 +9,7 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.LruCache
+import com.codescv.delta.diag.DeltaDiagLog
 import com.codescv.delta.i18n.DeltaI18n
 import com.codescv.delta.i18n.StrKey
 import com.codescv.delta.library.ZipRomExtractor
@@ -55,6 +56,7 @@ class SkinRepository(private val context: Context, private val skinsRoot: File) 
             LoadedSkin(SkinSource.Bundled(family), DeltaSkin.parse(family, json)).also { parsed[key] = it }
         } catch (e: Exception) {
             Log.w(TAG, "cannot load bundled skin $family", e)
+            DeltaDiagLog.log("INPUT", "bundled skin error family=$family: ${e.javaClass.simpleName}: ${e.message}")
             null
         }
     }
@@ -146,6 +148,7 @@ class SkinRepository(private val context: Context, private val skinsRoot: File) 
             }
         } catch (e: Exception) {
             Log.w(TAG, "render $fileName failed", e)
+            DeltaDiagLog.log("INPUT", "skin render error file=$fileName: ${e.javaClass.simpleName}: ${e.message}")
             null
         } ?: return null
         cache.put(key, bmp)

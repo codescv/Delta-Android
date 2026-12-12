@@ -6,20 +6,24 @@ data class ResolvedEmailActivity(
     val activityName: String,
 )
 
-/** An email client's explicit `ACTION_SEND` compose activity, resolved for a specific MIME type. */
+/** An email client's explicit `ACTION_SEND` or `ACTION_SEND_MULTIPLE` compose activity. */
 data class EmailComposeTarget(
     val packageName: String,
     val activityName: String,
     val mimeType: String,
+    val action: String = FeedbackEmailTargetResolver.ACTION_SEND,
 )
 
 /**
- * Pure-JVM description of the explicit `ACTION_SEND` intent used to open an email client's compose
- * screen with an image attachment. [AgentFeedbackHelper] maps this 1:1 onto an `android.content.Intent`.
+ * Pure-JVM description of the explicit `ACTION_SEND` (1 attachment) or `ACTION_SEND_MULTIPLE`
+ * (2+ attachments) intent used to open an email client's compose screen directly.
  *
- * Invariant: [hasSelector] is always `false`. A `selector` (`ACTION_SENDTO mailto:`) on an
- * `ACTION_SEND image/...` intent is what made Android 15-17 (intent filter enforcement) reject the
- * launch with `MATCH_NO_TYPE` or ColorOS hijack it into the generic "分享1张图片" share sheet.
+ * Invariants:
+ * - [hasSelector] is always `false`. Never set a `mailto:` selector on a typed `ACTION_SEND` /
+ *   `ACTION_SEND_MULTIPLE` intent (Android 15-17 rejects with `MATCH_NO_TYPE` or ColorOS hijacks
+ *   it into the generic share sheet).
+ * - [text] is always a plain `String` (never `ArrayList<CharSequence>`).
+ * - [streamUris] contains ALL attachment URIs.
  */
 data class FeedbackSendIntentSpec(
     val action: String,
@@ -29,24 +33,30 @@ data class FeedbackSendIntentSpec(
     val recipients: List<String>,
     val subject: String,
     val text: String,
-    val streamUri: String,
+    val streamUris: List<String>,
     val clipLabel: String,
     val grantReadUriPermission: Boolean,
     val hasSelector: Boolean,
-)
+) {
+    /** Primary stream URI for single-attachment callers. */
+    val streamUri: String get() = streamUris.firstOrNull().orEmpty()
+}
 
 /**
- * Resolves installed email clients' `ACTION_SEND` compose activities so a feedback email with an
- * image attachment opens the email app's compose screen directly (explicit component, no selector)
- * instead of the system share sheet. Pure Kotlin so the ordering/filtering rules are unit-testable.
+ * Resolves installed email clients' `ACTION_SEND` / `ACTION_SEND_MULTIPLE` compose activities so a
+ * feedback email with image and/or diagnostic log attachments opens the email app's compose screen
+ * directly (explicit component, no selector) instead of the system share sheet.
  */
 object FeedbackEmailTargetResolver {
     const val ACTION_SEND = "android.intent.action.SEND"
+    const val ACTION_SEND_MULTIPLE = "android.intent.action.SEND_MULTIPLE"
     const val GMAIL_PACKAGE = "com.google.android.gm"
     const val DEFAULT_IMAGE_MIME = "image/*"
+    const val TEXT_PLAIN_MIME = "text/plain"
     const val WILDCARD_MIME = "*/*"
     const val RFC822_MIME = "message/rfc822"
-    const val CLIP_LABEL = "feedback_image"
+    const val CLIP_LABEL = "feedback_attachment"
+    const val MULTI_CLIP_LABEL = "feedback_attachments"
 
     /** Packages that only ever host the system disambiguation/chooser UI, never an email client. */
     private val RESOLVER_PACKAGES =
@@ -89,11 +99,6 @@ object FeedbackEmailTargetResolver {
     private fun isOemSystemPackage(pkg: String): Boolean =
         OEM_SYSTEM_PREFIXES.any { pkg == it.trimEnd('.') || pkg.startsWith(it) }
 
-    /**
-     * Returns the user's default `mailto:` email package from `resolveActivity(..., MATCH_DEFAULT_ONLY)`,
-     * or `null` when it resolved to a system resolver/chooser (no default chosen) or to an OEM system
-     * package that is not itself a genuine `mailto:` handler in [mailtoActivities].
-     */
     fun defaultEmailPackage(
         defaultMailto: ResolvedEmailActivity?,
         mailtoActivities: List<ResolvedEmailActivity>,
@@ -108,11 +113,6 @@ object FeedbackEmailTargetResolver {
         return pkg
     }
 
-    /**
-     * Deterministic candidate order: (1) user's default `mailto:` app (if a real email client),
-     * (2) Gmail (probed even if not reported by the `mailto:` query; dropped later when it exposes no
-     * `ACTION_SEND` activity), (3) the remaining discovered `mailto:` handlers in query order.
-     */
     fun orderEmailPackages(
         defaultMailto: ResolvedEmailActivity?,
         mailtoActivities: List<ResolvedEmailActivity>,
@@ -132,24 +132,71 @@ object FeedbackEmailTargetResolver {
         return ordered.toList()
     }
 
-    /** `ACTION_SEND` MIME types to try per package: attachment MIME (or [DEFAULT_IMAGE_MIME]), [DEFAULT_IMAGE_MIME], [WILDCARD_MIME], [RFC822_MIME]. */
+    /**
+     * `ACTION_SEND` MIME candidates: primary MIME, major-type wildcard (if concrete), wildcard, and `message/rfc822`.
+     * Never clamps non-image MIME types (e.g. `text/plain`) to `image/any`.
+     */
     fun sendMimeCandidates(attachmentMime: String?): List<String> {
-        val primary = attachmentMime?.trim().orEmpty().ifBlank { DEFAULT_IMAGE_MIME }
-        return listOf(primary, DEFAULT_IMAGE_MIME, WILDCARD_MIME, RFC822_MIME).distinct()
+        val primary = attachmentMime?.trim().orEmpty().ifBlank { WILDCARD_MIME }
+        val typeWildcard = majorTypeWildcard(primary)
+        return buildList {
+            add(primary)
+            if (typeWildcard != null) add(typeWildcard)
+            add(WILDCARD_MIME)
+            add(RFC822_MIME)
+        }.distinct()
     }
 
     /**
-     * Finds [packageName]'s `ACTION_SEND` compose activity. [querySend] mirrors
-     * `queryIntentActivities(Intent(ACTION_SEND).setType(mime).setPackage(pkg), ...)`. Within one MIME,
-     * prefers the same activity that handles `mailto:` (e.g. Gmail's `ComposeActivityGmailExternal`).
+     * `ACTION_SEND_MULTIPLE` MIME candidates:
+     * common MIME (wildcard if mixed types), major-type wildcard (if concrete), wildcard, and `message/rfc822`.
+     */
+    fun sendMultipleMimeCandidates(attachmentMimes: List<String>): List<String> {
+        val cleaned = attachmentMimes.mapNotNull { it.trim().ifEmpty { null } }
+        val commonMime = commonMimeType(cleaned)
+        val typeWildcard = majorTypeWildcard(commonMime)
+        return buildList {
+            add(commonMime)
+            if (typeWildcard != null) add(typeWildcard)
+            add(WILDCARD_MIME)
+            add(RFC822_MIME)
+        }.distinct()
+    }
+
+    fun commonMimeType(mimes: List<String>): String {
+        val cleaned = mimes.mapNotNull { it.trim().ifEmpty { null } }
+        if (cleaned.isEmpty()) return WILDCARD_MIME
+        val distinct = cleaned.distinct()
+        if (distinct.size == 1) return distinct.first()
+        val majors = distinct.map { it.substringBefore('/', "") }.distinct()
+        if (majors.size == 1 && majors.first().isNotEmpty() && majors.first() != "*") {
+            return "${majors.first()}/*"
+        }
+        return WILDCARD_MIME
+    }
+
+    private fun majorTypeWildcard(mime: String): String? {
+        val slash = mime.indexOf('/')
+        if (slash <= 0 || slash == mime.lastIndex) return null
+        val major = mime.substring(0, slash)
+        val subtype = mime.substring(slash + 1)
+        if (major == "*" || subtype == "*") return null
+        return "$major/*"
+    }
+
+    /**
+     * Finds [packageName]'s compose activity for [action] (`ACTION_SEND` or `ACTION_SEND_MULTIPLE`).
+     * [querySend] receives `(packageName, action, mimeType)` so `ACTION_SEND_MULTIPLE` resolves
+     * accurately and independently of `ACTION_SEND`.
      */
     fun findSendActivity(
         packageName: String,
-        attachmentMime: String?,
+        action: String,
+        mimeCandidates: List<String>,
         mailtoActivities: List<ResolvedEmailActivity>,
-        querySend: (packageName: String, mimeType: String) -> List<ResolvedEmailActivity>,
+        querySend: (packageName: String, action: String, mimeType: String) -> List<ResolvedEmailActivity>,
     ): EmailComposeTarget? {
-        val candidates = sendMimeCandidates(attachmentMime)
+        val candidates = mimeCandidates.ifEmpty { listOf(WILDCARD_MIME, RFC822_MIME) }
         val primaryMime = candidates.first()
         val mailtoNames =
             mailtoActivities
@@ -158,16 +205,15 @@ object FeedbackEmailTargetResolver {
                 .toSet()
         for (mime in candidates) {
             val matches =
-                querySend(packageName, mime)
+                querySend(packageName, action, mime)
                     .filter { it.packageName == packageName && !isSystemResolver(it) && it.activityName.isNotBlank() }
             if (matches.isEmpty()) continue
             val best = matches.firstOrNull { it.activityName in mailtoNames } ?: matches.first()
-            // Deliver with the real attachment MIME when the activity was matched by a filter accepting it
-            // (image/*, */*); keep message/rfc822 when that is the only filter the composer declares.
             return EmailComposeTarget(
                 packageName = packageName,
                 activityName = best.activityName,
                 mimeType = if (mime == RFC822_MIME) mime else primaryMime,
+                action = action,
             )
         }
         return null
@@ -177,10 +223,32 @@ object FeedbackEmailTargetResolver {
         defaultMailto: ResolvedEmailActivity?,
         mailtoActivities: List<ResolvedEmailActivity>,
         attachmentMime: String?,
-        querySend: (packageName: String, mimeType: String) -> List<ResolvedEmailActivity>,
+        querySend: (packageName: String, action: String, mimeType: String) -> List<ResolvedEmailActivity>,
     ): List<EmailComposeTarget> =
-        orderEmailPackages(defaultMailto, mailtoActivities)
-            .mapNotNull { pkg -> findSendActivity(pkg, attachmentMime, mailtoActivities, querySend) }
+        resolveComposeTargets(
+            defaultMailto = defaultMailto,
+            mailtoActivities = mailtoActivities,
+            attachmentMimes = listOfNotNull(attachmentMime),
+            querySend = querySend,
+        )
+
+    fun resolveComposeTargets(
+        defaultMailto: ResolvedEmailActivity?,
+        mailtoActivities: List<ResolvedEmailActivity>,
+        attachmentMimes: List<String>,
+        querySend: (packageName: String, action: String, mimeType: String) -> List<ResolvedEmailActivity>,
+    ): List<EmailComposeTarget> {
+        val isMultiple = attachmentMimes.size >= 2
+        val action = if (isMultiple) ACTION_SEND_MULTIPLE else ACTION_SEND
+        val candidates =
+            if (isMultiple) {
+                sendMultipleMimeCandidates(attachmentMimes)
+            } else {
+                sendMimeCandidates(attachmentMimes.firstOrNull())
+            }
+        return orderEmailPackages(defaultMailto, mailtoActivities)
+            .mapNotNull { pkg -> findSendActivity(pkg, action, candidates, mailtoActivities, querySend) }
+    }
 
     fun buildAttachmentSendSpec(
         recipient: String,
@@ -188,18 +256,30 @@ object FeedbackEmailTargetResolver {
         text: String,
         target: EmailComposeTarget,
         attachmentUri: String,
-    ): FeedbackSendIntentSpec =
-        FeedbackSendIntentSpec(
-            action = ACTION_SEND,
+    ): FeedbackSendIntentSpec = buildAttachmentsSendSpec(recipient, subject, text, target, listOf(attachmentUri))
+
+    fun buildAttachmentsSendSpec(
+        recipient: String,
+        subject: String,
+        text: String,
+        target: EmailComposeTarget,
+        attachmentUris: List<String>,
+    ): FeedbackSendIntentSpec {
+        require(attachmentUris.isNotEmpty()) { "At least one attachment URI is required" }
+        val isMultiple = attachmentUris.size >= 2
+        val action = if (isMultiple) ACTION_SEND_MULTIPLE else ACTION_SEND
+        return FeedbackSendIntentSpec(
+            action = action,
             packageName = target.packageName,
             className = target.activityName.takeIf { it.isNotBlank() },
-            mimeType = target.mimeType.ifBlank { DEFAULT_IMAGE_MIME },
+            mimeType = target.mimeType.ifBlank { WILDCARD_MIME },
             recipients = listOf(recipient),
             subject = subject,
             text = text,
-            streamUri = attachmentUri,
-            clipLabel = CLIP_LABEL,
+            streamUris = attachmentUris,
+            clipLabel = if (isMultiple) MULTI_CLIP_LABEL else CLIP_LABEL,
             grantReadUriPermission = true,
             hasSelector = false,
         )
+    }
 }

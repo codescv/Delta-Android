@@ -55,6 +55,10 @@
     <string name="agent_feedback_change_image">Change image</string>
     <string name="agent_feedback_remove_image">Remove image</string>
     <string name="agent_feedback_image_attach_failed">Unable to attach the selected image</string>
+    <string name="agent_feedback_include_logs">Attach recent ~10 min diagnostic logs</string>
+    <string name="agent_feedback_include_logs_hint">Includes in-memory app logs, recent crash (if any), and system logs; secrets redacted</string>
+    <string name="agent_feedback_preparing">Preparing…</string>
+    <string name="agent_feedback_log_attach_failed">Unable to prepare diagnostic logs</string>
     <string name="agent_feedback_action_save_email">Save Email</string>
     <string name="agent_feedback_action_send">Send Feedback</string>
     <string name="agent_feedback_action_cancel">Cancel</string>

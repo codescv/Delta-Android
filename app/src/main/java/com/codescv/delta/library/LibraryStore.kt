@@ -1,5 +1,6 @@
 package com.codescv.delta.library
 
+import com.codescv.delta.diag.DeltaDiagLog
 import com.codescv.delta.model.GameSystem
 import com.codescv.delta.saves.SaveFileManager
 import kotlinx.coroutines.CoroutineScope
@@ -117,6 +118,7 @@ class LibraryStore(
                 isScanning = false,
             )
         }
+        DeltaDiagLog.log("APP", "library rescan count=${scanned.size}")
         return scanned
     }
 
