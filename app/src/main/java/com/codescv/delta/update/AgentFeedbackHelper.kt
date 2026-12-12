@@ -561,10 +561,7 @@ object AgentFeedbackHelper {
             showToast(context, R.string.agent_feedback_image_attach_failed)
             return false
         }
-        if (prepared.logFailed) {
-            showToast(context, R.string.agent_feedback_log_attach_failed)
-            return false
-        }
+        // If diagnostic log staging failed, degrade gracefully and still dispatch the feedback email.
         val attachments = prepared.all
         val effectiveAttachmentName = prepared.image?.displayName
         val effectiveLogName = prepared.diagnosticLog?.displayName
