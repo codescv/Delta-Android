@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Version 2.0.5 tracked the iOS Delta release this port is based on; later
 versions are Android-only updates.
 
+## [2.3.3] - 2026-12-24
+
+### Fixed
+
+- **Ask Every Time (`ConflictPolicy.ASK`) auto-state safety (full Delta iOS v2.2.4 parity)**: While a `save.srm` battery-save conflict is pending across Google Drive or WebDAV, auto-save transfers (`.svs` and `.png`, including iOS `auto.svs` and Android `auto1`/`auto2`) are now deferred in both directions with zero uploads and clean `states_index.json` handling (no dangling IDs).
+- **Keep This Device (`KEEP_LOCAL`) rejected cloud auto-state cleanup**: Resolving a `save.srm` conflict with **Keep This Device** now drops rejected cloud auto-states (across Google Drive and WebDAV, including `states/*.svs` fallback when `states_index.json` is absent) while conservatively preserving auto-states edited on both devices or on non-MD5 WebDAV without a prior baseline, preventing `autoResume` from rolling back kept saves on next launch.
+- **Battery-save (`.srm`) import cleans up iOS `auto.state`**: `SaveFileManager.deleteAutoStates` now deletes Android `auto1`/`auto2`, iOS `auto`, and every indexed auto-save entry so importing a `.srm` file after iOS sync boots cleanly into the imported save.
+- **Non-MD5 WebDAV unchanged-file check**: Fixed `syncSingleFile` Case C so unchanged files on WebDAV servers without MD5 checksums return `SKIPPED` instead of falling through into conflict deferral.
+
 ## [2.3.1] - 2026-12-03
 
 ### Fixed

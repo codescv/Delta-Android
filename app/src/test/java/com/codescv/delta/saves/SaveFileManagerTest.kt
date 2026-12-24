@@ -148,4 +148,32 @@ class SaveFileManagerTest {
         m.deleteAllData(rom)
         assertFalse(m.hasSaveRam(rom))
     }
+
+    @Test
+    fun importSaveRamAndDeleteAutoStates_removesIosAutoStateAsWellAsAndroidAutoSlots() {
+        val m = SaveFileManager(tmp.root)
+        // Seed Android auto1, auto2, iOS-synced "auto" (kind="auto"), plus a general save state.
+        m.writeState(rom, byteArrayOf(1), header, byteArrayOf(10), SaveStateType.AUTO, id = "auto1")
+        m.writeState(rom, byteArrayOf(2), header, byteArrayOf(20), SaveStateType.AUTO, id = "auto2")
+        m.writeState(rom, byteArrayOf(3), header, byteArrayOf(30), SaveStateType.AUTO, id = "auto")
+        val general = m.writeState(rom, byteArrayOf(4), header, null, SaveStateType.GENERAL, name = "Keep Me")
+        assertTrue(m.stateFile(rom, "auto").isFile)
+        assertTrue(m.screenshotFile(rom, "auto").isFile)
+        assertEquals(3, m.sections(rom)[SaveStateType.AUTO]!!.size)
+
+        // Importing battery SRAM must invalidate all auto states including iOS "auto", while keeping general states.
+        m.importSaveRam(ByteArray(1024) { 0x42 }, rom)
+        assertNull("latestAutoState must be null after importSaveRam", m.latestAutoState(rom))
+        assertFalse(m.stateFile(rom, "auto").exists())
+        assertFalse(m.screenshotFile(rom, "auto").exists())
+        assertFalse(m.stateFile(rom, "auto1").exists())
+        assertFalse(m.stateFile(rom, "auto2").exists())
+        assertTrue("General state must be preserved", m.stateFile(rom, general.id).isFile)
+        assertEquals(listOf(general.id), m.readStateIndex(rom).map { it.id })
+
+        // Even an unindexed stray `auto.state` on disk is cleaned up by deleteAutoStates.
+        m.stateFile(rom, "auto").writeBytes(byteArrayOf(9, 9))
+        m.deleteAutoStates(rom)
+        assertFalse(m.stateFile(rom, "auto").exists())
+    }
 }

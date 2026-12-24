@@ -8,8 +8,8 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val deltaVersionName = "2.3.2"
-val deltaVersionCode = 20302
+val deltaVersionName = "2.3.3"
+val deltaVersionCode = 20303
 
 val localProps = Properties().apply {
     val f = rootProject.file("local.properties")

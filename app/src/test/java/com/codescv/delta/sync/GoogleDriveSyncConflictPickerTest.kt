@@ -512,7 +512,7 @@ class GoogleDriveSyncConflictPickerTest {
     }
 
     @Test
-    fun syncManager_useCloudOnBatterySave_prunesInvalidatedAutoStateConflict() = runBlocking {
+    fun syncManager_useCloudOnBatterySave_defersAutoStateBehindSrmAndConvergesOnNextSync() = runBlocking {
         MockDriveHttpServer().use { server ->
             val root = tempFolder.newFolder("mgrPruneAuto")
             val saves = SaveFileManager(root)
@@ -553,16 +553,283 @@ class GoogleDriveSyncConflictPickerTest {
                     tokenEndpoint = server.tokenEndpoint,
                     revokeEndpoint = server.revokeEndpoint,
                 )
+                // auto1.svs is silently deferred behind the save.srm conflict -> only 1 pending conflict.
                 val res = manager.syncNow()
-                assertEquals(2, res.pendingConflicts.size)
+                assertEquals(1, res.pendingConflicts.size)
+                val srmConflict = res.pendingConflicts.single()
+                assertEquals(SyncConflictKind.BATTERY_SAVE, srmConflict.kind)
 
-                val srmConflict = res.pendingConflicts.first { it.kind == SyncConflictKind.BATTERY_SAVE }
+                // Resolving save.srm -> USE_CLOUD invalidates local auto1 and leaves 0 pending conflicts.
                 assertTrue(manager.resolveConflict(srmConflict, ConflictChoice.USE_CLOUD).isSuccess)
-                // Local auto1 was deleted by USE_CLOUD on save.srm, so its stale conflict is pruned too!
                 assertTrue(manager.uiState.value.pendingConflicts.isEmpty())
+                assertArrayEquals("CLOUD-SRM".toByteArray(), saves.readSaveRam(rom))
+                assertNull("Stale local auto1 should be invalidated on USE_CLOUD", saves.latestAutoState(rom))
+
+                // Next sync downloads cloud auto1 cleanly with 0 conflicts and full convergence.
+                val next = manager.syncNow()
+                assertTrue("Errors: ${next.errors}", next.errors.isEmpty())
+                assertEquals(0, next.conflicts)
+                assertTrue(next.pendingConflicts.isEmpty())
+                assertEquals(1, next.downloaded)
+                assertArrayEquals("CLOUD-AUTO".toByteArray(), saves.readState(rom, "auto1").second)
+
+                // Steady state: third sync transfers nothing.
+                val steady = manager.syncNow()
+                assertEquals(0, steady.conflicts)
+                assertEquals(0, steady.uploaded)
+                assertEquals(0, steady.downloaded)
             } finally {
                 scope.cancel()
             }
+        }
+    }
+
+    @Test
+    fun askPolicy_batterySaveConflict_defersAutoStatesBothDirectionsWithZeroUploadsAndCleanIndex() = runBlocking {
+        MockDriveHttpServer().use { server ->
+            val root = tempFolder.newFolder("askDeferAutoBothDirs")
+            val saves = SaveFileManager(root)
+            val rom = makeRom(root, "Pokemon Emerald.gba", "gba", 0xCAFEBABEL)
+            val header = SaveStateHeader("gba", "gba", 0xCAFEBABEL, 1000.0)
+
+            // Local has Android save.srm + local-only auto1 (.state + .png)
+            val localSrm = "ANDROID-SRM".toByteArray()
+            saves.writeSaveRam(localSrm, rom)
+            saves.saveRamFile(rom).setLastModified(1_700_000_010_000L)
+            saves.writeState(rom, "ANDROID-AUTO1".toByteArray(), header, "ANDROID-PNG1".toByteArray(), SaveStateType.AUTO, id = "auto1")
+            val localIndexBefore = saves.readStateIndex(rom)
+
+            // Cloud has iOS save.srm + remote-only auto.svs + auto.png + states_index.json
+            val r = server.seedFolder("Delta Sync")
+            val g = server.seedFolder("games", r.id)
+            val gameFolder = server.seedFolder("gba_cafebabe", g.id)
+            val statesFolder = server.seedFolder("states", gameFolder.id)
+            val cloudSrm = "IOS-SRM".toByteArray()
+            val cloudAutoSvs = SaveStateContainer.encode("IOS-AUTO".toByteArray(), header)
+            val cloudAutoPng = "IOS-AUTO-PNG".toByteArray()
+            server.seedFile(gameFolder.id, "save.srm", cloudSrm, modifiedTimeMs = 1_700_000_050_000L)
+            server.seedFile(statesFolder.id, "auto.svs", cloudAutoSvs, modifiedTimeMs = 1_700_000_050_000L)
+            server.seedFile(statesFolder.id, "auto.png", cloudAutoPng, mimeType = "image/png", modifiedTimeMs = 1_700_000_050_000L)
+            val remoteIndexBytes = syncPrettyJson.encodeToString(
+                ListSerializer(RemoteSaveStateEntry.serializer()),
+                listOf(RemoteSaveStateEntry("auto", "auto", "Auto Save", false, 1000L, 1_700_000_050_000L, "gba", "gba")),
+            ).toByteArray(Charsets.UTF_8)
+            val remoteIndexNode = server.seedFile(
+                gameFolder.id,
+                "states_index.json",
+                remoteIndexBytes,
+                mimeType = "application/json",
+                modifiedTimeMs = 1_700_000_050_000L,
+            )
+            server.seedFile(
+                gameFolder.id,
+                "meta.json",
+                syncPrettyJson.encodeToString(
+                    RemoteGameMeta.serializer(),
+                    RemoteGameMeta(1, "gba_cafebabe", "Pokemon Emerald", "gba", "cafebabe", 1_700_000_050_000L, "iPhone 16"),
+                ).toByteArray(Charsets.UTF_8),
+                mimeType = "application/json",
+                modifiedTimeMs = 1_700_000_050_000L,
+            )
+
+            val engine = makeEngine(server, saves, root, clockMs = 1_700_000_100_000L)
+            val uploadsBefore = server.uploadCount.get()
+            val res = engine.syncAll(listOf(rom), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+
+            assertTrue(res.errors.isEmpty())
+            assertEquals(1, res.pendingConflicts.size)
+            assertEquals(SyncConflictKind.BATTERY_SAVE, res.pendingConflicts.single().kind)
+            assertEquals(0, res.uploaded)
+            assertEquals(0, res.downloaded)
+            assertEquals("Deferred-only sync must perform 0 uploads", uploadsBefore, server.uploadCount.get())
+
+            // iOS auto.svs + auto.png were NOT downloaded locally; local auto1.svs + auto1.png were NOT uploaded.
+            assertFalse("Remote iOS auto.state must not be downloaded while save.srm is deferred", saves.stateFile(rom, "auto").exists())
+            assertFalse("Remote iOS auto.png must not be downloaded while save.srm is deferred", saves.screenshotFile(rom, "auto").exists())
+            assertNull("Local auto1.svs must not be uploaded while save.srm is deferred", server.findByPath("Delta Sync", "games", "gba_cafebabe", "states", "auto1.svs"))
+            assertNull("Local auto1.png must not be uploaded while save.srm is deferred", server.findByPath("Delta Sync", "games", "gba_cafebabe", "states", "auto1.png"))
+
+            // Both local and remote state indices remain clean with zero dangling IDs.
+            assertEquals(localIndexBefore, saves.readStateIndex(rom))
+            assertArrayEquals(remoteIndexBytes, remoteIndexNode.bytes)
+            assertTrue("Baseline must not record deferred auto states", engine.loadBaseline().isEmpty())
+
+            // Also verify when remote states_index.json is missing AND only deferred auto states exist -> 0 uploads.
+            val root2 = tempFolder.newFolder("askDeferNoRemoteIdx")
+            val saves2 = SaveFileManager(root2)
+            val rom2 = makeRom(root2, "Zelda.gba", "gba", 0x11220033L)
+            val header2 = SaveStateHeader("gba", "gba", 0x11220033L, 1000.0)
+            saves2.writeSaveRam("LOCAL-SRM".toByteArray(), rom2)
+            saves2.writeState(rom2, "LOCAL-AUTO1".toByteArray(), header2, null, SaveStateType.AUTO, id = "auto1")
+            val gameFolder2 = server.seedFolder("gba_11220033", g.id)
+            server.seedFile(gameFolder2.id, "save.srm", "CLOUD-SRM".toByteArray(), modifiedTimeMs = 1_700_000_050_000L)
+            val statesFolder2 = server.seedFolder("states", gameFolder2.id)
+            server.seedFile(statesFolder2.id, "auto.svs", SaveStateContainer.encode("IOS-AUTO".toByteArray(), header2), modifiedTimeMs = 1_700_000_050_000L)
+
+            val engine2 = makeEngine(server, saves2, root2, clockMs = 1_700_000_100_000L)
+            val uploadsBefore2 = server.uploadCount.get()
+            val res2 = engine2.syncAll(listOf(rom2), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+            assertEquals(1, res2.pendingConflicts.size)
+            assertEquals(0, res2.uploaded)
+            assertEquals(0, res2.downloaded)
+            assertEquals("Deferred-only sync without remote states_index.json must perform 0 uploads", uploadsBefore2, server.uploadCount.get())
+            assertNull(server.findByPath("Delta Sync", "games", "gba_11220033", "states_index.json"))
+            assertNull(server.findByPath("Delta Sync", "games", "gba_11220033", "meta.json"))
+        }
+    }
+
+    @Test
+    fun resolveConflict_keepLocal_batterySave_discardsRejectedCloudIosAutoStateAndConvergesCleanly() = runBlocking {
+        MockDriveHttpServer().use { server ->
+            val root = tempFolder.newFolder("keepLocalDiscardIosAuto")
+            val saves = SaveFileManager(root)
+            val rom = makeRom(root, "Pokemon FireRed.gba", "gba", 0x45456767L)
+            val header = SaveStateHeader("gba", "gba", 0x45456767L, 1000.0)
+
+            // Initial shared baseline: save.srm + iOS auto.svs + a general state "gen1"
+            val r = server.seedFolder("Delta Sync")
+            val g = server.seedFolder("games", r.id)
+            val gameFolder = server.seedFolder("gba_45456767", g.id)
+            val statesFolder = server.seedFolder("states", gameFolder.id)
+            server.seedFile(gameFolder.id, "save.srm", "SRAM-V1".toByteArray(), modifiedTimeMs = 1_700_000_001_000L)
+            server.seedFile(statesFolder.id, "auto.svs", SaveStateContainer.encode("IOS-AUTO-V1".toByteArray(), header), modifiedTimeMs = 1_700_000_001_000L)
+            server.seedFile(statesFolder.id, "gen1.svs", SaveStateContainer.encode("GEN1-V1".toByteArray(), header), modifiedTimeMs = 1_700_000_001_000L)
+            server.seedFile(
+                gameFolder.id,
+                "states_index.json",
+                syncPrettyJson.encodeToString(
+                    ListSerializer(RemoteSaveStateEntry.serializer()),
+                    listOf(
+                        RemoteSaveStateEntry("auto", "auto", "Auto Save", false, 1000L, 1_700_000_001_000L, "gba", "gba"),
+                        RemoteSaveStateEntry("gen1", "general", "Before Gym", false, 1000L, 1_700_000_001_000L, "gba", "gba"),
+                    ),
+                ).toByteArray(Charsets.UTF_8),
+                mimeType = "application/json",
+                modifiedTimeMs = 1_700_000_001_000L,
+            )
+
+            val engine = makeEngine(server, saves, root, clockMs = 1_700_000_002_000L)
+            val initRes = engine.syncAll(listOf(rom), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+            assertEquals(3, initRes.downloaded)
+            assertTrue(saves.stateFile(rom, "auto").isFile)
+
+            // Diverge: Android plays locally (save.srm v2 + local auto1); iOS plays (cloud save.srm v2 + newer auto.svs v2).
+            val localSrm = "ANDROID-SRAM-V2".toByteArray()
+            saves.writeSaveRam(localSrm, rom)
+            saves.saveRamFile(rom).setLastModified(1_700_000_010_000L)
+            saves.writeState(rom, "ANDROID-AUTO1-V2".toByteArray(), header, null, SaveStateType.AUTO, id = "auto1")
+            saves.stateFile(rom, "auto1").setLastModified(1_700_000_010_000L)
+
+            val remoteSrm = server.findByPath("Delta Sync", "games", "gba_45456767", "save.srm")!!
+            remoteSrm.bytes = "IOS-SRAM-V2-REJECTED".toByteArray()
+            remoteSrm.modifiedTimeMs = 1_700_000_050_000L
+            val remoteIosAuto = server.findByPath("Delta Sync", "games", "gba_45456767", "states", "auto.svs")!!
+            remoteIosAuto.bytes = SaveStateContainer.encode("IOS-AUTO-V2-REJECTED".toByteArray(), header)
+            remoteIosAuto.modifiedTimeMs = 1_700_000_050_000L
+            val remoteIdxNode = server.findByPath("Delta Sync", "games", "gba_45456767", "states_index.json")!!
+            remoteIdxNode.bytes = syncPrettyJson.encodeToString(
+                ListSerializer(RemoteSaveStateEntry.serializer()),
+                listOf(
+                    RemoteSaveStateEntry("auto", "auto", "Auto Save", false, 1000L, 1_700_000_050_000L, "gba", "gba"),
+                    RemoteSaveStateEntry("gen1", "general", "Before Gym", false, 1000L, 1_700_000_001_000L, "gba", "gba"),
+                ),
+            ).toByteArray(Charsets.UTF_8)
+
+            // First sync defers save.srm and does NOT download rejected IOS-AUTO-V2 or upload auto1.
+            val conflictRes = engine.syncAll(listOf(rom), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+            assertEquals(1, conflictRes.pendingConflicts.size)
+            assertEquals(SyncConflictKind.BATTERY_SAVE, conflictRes.pendingConflicts.single().kind)
+            assertArrayEquals("IOS-AUTO-V1".toByteArray(), saves.readState(rom, "auto").second)
+
+            // User chooses KEEP_LOCAL on save.srm -> rejected iOS `auto` is dropped from remote index & stale local `auto` cleared,
+            // while non-auto `gen1` is preserved!
+            engine.resolveConflict(conflictRes.pendingConflicts.single(), ConflictChoice.KEEP_LOCAL, listOf(rom))
+            assertArrayEquals(localSrm, remoteSrm.bytes)
+            assertFalse("Stale local iOS auto.state must be cleared on KEEP_LOCAL", saves.stateFile(rom, "auto").exists())
+            val remoteIdxAfterKeepLocal = syncJson.decodeFromString<List<RemoteSaveStateEntry>>(
+                remoteIdxNode.bytes.toString(Charsets.UTF_8),
+            )
+            assertEquals(listOf("gen1"), remoteIdxAfterKeepLocal.map { it.id })
+
+            // Next sync uploads Android's auto1 and does NOT download rejected iOS auto.svs!
+            val nextRes = engine.syncAll(listOf(rom), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+            assertTrue(nextRes.errors.isEmpty())
+            assertEquals(0, nextRes.conflicts)
+            assertEquals(0, nextRes.downloaded)
+            assertEquals(1, nextRes.uploaded)
+            assertFalse("Rejected iOS auto.svs must NOT be downloaded after KEEP_LOCAL", saves.stateFile(rom, "auto").exists())
+            assertEquals("auto1", saves.latestAutoState(rom)?.id)
+            assertArrayEquals("ANDROID-AUTO1-V2".toByteArray(), saves.readState(rom, "auto1").second)
+
+            // Steady state on following sync
+            val steady = engine.syncAll(listOf(rom), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+            assertEquals(0, steady.conflicts)
+            assertEquals(0, steady.uploaded)
+            assertEquals(0, steady.downloaded)
+        }
+    }
+
+    @Test
+    fun resolveConflict_keepLocal_batterySave_writesEmptyStatesIndexWhenRemoteIndexMissingAndPreservesBothSidesModifiedAuto() = runBlocking {
+        MockDriveHttpServer().use { server ->
+            // Case 1: remote has NO states_index.json, only states/auto.svs paired with rejected cloud SRAM.
+            val root1 = tempFolder.newFolder("keepLocalNoIndex")
+            val saves1 = SaveFileManager(root1)
+            val rom1 = makeRom(root1, "Metroid Zero.gba", "gba", 0x67678989L)
+            val header1 = SaveStateHeader("gba", "gba", 0x67678989L, 1000.0)
+            saves1.writeSaveRam("LOCAL-SRM".toByteArray(), rom1)
+            val r = server.seedFolder("Delta Sync")
+            val g = server.seedFolder("games", r.id)
+            val gameFolder1 = server.seedFolder("gba_67678989", g.id)
+            val statesFolder1 = server.seedFolder("states", gameFolder1.id)
+            server.seedFile(gameFolder1.id, "save.srm", "CLOUD-SRM".toByteArray(), modifiedTimeMs = 1_700_000_050_000L)
+            server.seedFile(statesFolder1.id, "auto.svs", SaveStateContainer.encode("IOS-AUTO-REJECTED".toByteArray(), header1), modifiedTimeMs = 1_700_000_050_000L)
+
+            val engine1 = makeEngine(server, saves1, root1, clockMs = 1_700_000_100_000L)
+            val c1 = engine1.syncAll(listOf(rom1), SyncOptions(conflictPolicy = ConflictPolicy.ASK)).pendingConflicts.single()
+            engine1.resolveConflict(c1, ConflictChoice.KEEP_LOCAL, listOf(rom1))
+
+            val uploadedIdx = server.findByPath("Delta Sync", "games", "gba_67678989", "states_index.json")
+            assertNotNull("KEEP_LOCAL must upload empty [] states_index.json so next sync won't rebuild from states/auto.svs", uploadedIdx)
+            assertEquals(emptyList<RemoteSaveStateEntry>(), syncJson.decodeFromString<List<RemoteSaveStateEntry>>(uploadedIdx!!.bytes.toString(Charsets.UTF_8)))
+
+            val next1 = engine1.syncAll(listOf(rom1), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+            assertEquals(0, next1.downloaded)
+            assertEquals(0, next1.conflicts)
+            assertFalse(saves1.stateFile(rom1, "auto").exists())
+
+            // Case 2: BOTH sides modified the SAME auto state ID (`auto1`) -> preserve in remote index so next sync prompts!
+            val root2 = tempFolder.newFolder("keepLocalBothModifiedAuto")
+            val saves2 = SaveFileManager(root2)
+            val rom2 = makeRom(root2, "Minish Cap.gba", "gba", 0x98987676L)
+            val header2 = SaveStateHeader("gba", "gba", 0x98987676L, 1000.0)
+            saves2.writeSaveRam("LOCAL-SRM".toByteArray(), rom2)
+            saves2.writeState(rom2, "LOCAL-AUTO1".toByteArray(), header2, null, SaveStateType.AUTO, id = "auto1")
+            val gameFolder2 = server.seedFolder("gba_98987676", g.id)
+            val statesFolder2 = server.seedFolder("states", gameFolder2.id)
+            server.seedFile(gameFolder2.id, "save.srm", "CLOUD-SRM".toByteArray(), modifiedTimeMs = 1_700_000_050_000L)
+            server.seedFile(statesFolder2.id, "auto1.svs", SaveStateContainer.encode("CLOUD-AUTO1".toByteArray(), header2), modifiedTimeMs = 1_700_000_050_000L)
+            server.seedFile(
+                gameFolder2.id,
+                "states_index.json",
+                syncPrettyJson.encodeToString(
+                    ListSerializer(RemoteSaveStateEntry.serializer()),
+                    listOf(RemoteSaveStateEntry("auto1", "auto", null, false, 1000L, 1_700_000_050_000L, "gba", "gba")),
+                ).toByteArray(Charsets.UTF_8),
+                mimeType = "application/json",
+                modifiedTimeMs = 1_700_000_050_000L,
+            )
+
+            val engine2 = makeEngine(server, saves2, root2, clockMs = 1_700_000_100_000L)
+            val c2 = engine2.syncAll(listOf(rom2), SyncOptions(conflictPolicy = ConflictPolicy.ASK)).pendingConflicts.single()
+            engine2.resolveConflict(c2, ConflictChoice.KEEP_LOCAL, listOf(rom2))
+
+            // Next sync prompts explicitly for auto1 instead of silently discarding or overwriting either side.
+            val next2 = engine2.syncAll(listOf(rom2), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+            assertEquals(1, next2.pendingConflicts.size)
+            assertEquals(SyncConflictKind.SAVE_STATE, next2.pendingConflicts.single().kind)
+            assertEquals("auto1", next2.pendingConflicts.single().stateId)
+            assertArrayEquals("LOCAL-AUTO1".toByteArray(), saves2.readState(rom2, "auto1").second)
         }
     }
 

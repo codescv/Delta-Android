@@ -2,6 +2,7 @@ package com.codescv.delta.sync
 
 import com.codescv.delta.library.RomEntry
 import com.codescv.delta.saves.SaveFileManager
+import com.codescv.delta.saves.SaveStateContainer
 import com.codescv.delta.saves.SaveStateHeader
 import com.codescv.delta.saves.SaveStateInfo
 import com.codescv.delta.saves.SaveStateType
@@ -11,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.builtins.ListSerializer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -501,6 +503,115 @@ class WebDavSyncTest {
             val resRunning = engine.syncAll(listOf(rom))
             assertEquals(1, resRunning.skippedRunningGames)
             assertArrayEquals(bytes, saves.saveRamFile(rom).readBytes())
+        }
+    }
+
+    @Test
+    fun syncEngineOverWebDav_keepLocalBatterySave_discardsRejectedIosAutoAndNonMd5PreservesLocalAuto() = runBlocking {
+        // Case A: Standard WebDAV — KEEP_LOCAL on save.srm discards rejected iOS auto.svs (even without remote states_index.json).
+        MockWebDavHttpServer().use { server ->
+            val nowMs = AtomicLong(1_700_000_300_000L)
+            server.clockMs = nowMs.get()
+            val dir = tempFolder.newFolder("webdavKeepLocalDiscard")
+            val rom = makeRom(dir, "Pokemon_Emerald.gba", "gba", 0x33445566L)
+            val saves = SaveFileManager(dir)
+            val header = SaveStateHeader("gba", "gba", 0x33445566L, 1000.0)
+            saves.writeSaveRam("ANDROID-SRM".toByteArray(), rom)
+            saves.saveRamFile(rom).setLastModified(nowMs.get())
+
+            server.seedFolder("Delta Sync/games/gba_33445566/states")
+            server.seedFile("Delta Sync/games/gba_33445566/save.srm", "IOS-SRM-REJECTED".toByteArray(), modifiedTimeMs = nowMs.get() + 5_000L)
+            server.seedFile(
+                "Delta Sync/games/gba_33445566/states/auto.svs",
+                SaveStateContainer.encode("IOS-AUTO-REJECTED".toByteArray(), header),
+                modifiedTimeMs = nowMs.get() + 5_000L,
+            )
+
+            val client = WebDavDriveClient(server.baseUrl, server.username, server.password, clock = { nowMs.get() }, baseBackoffMs = 1L)
+            val engine = GoogleDriveSyncEngine(
+                driveApi = client,
+                saveFileManager = saves,
+                baselineFile = File(dir, WEBDAV_SYNC_STATE_FILE_NAME),
+                isGameRunning = { false },
+                clock = { nowMs.get() },
+                provider = SyncProvider.WEBDAV,
+                expectedBaselineScope = client.normalizedBaseUrl,
+            )
+
+            val conflictRes = engine.syncAll(listOf(rom), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+            assertEquals(1, conflictRes.pendingConflicts.size)
+            assertFalse("iOS auto.svs must be deferred while save.srm is conflicted", saves.stateFile(rom, "auto").exists())
+
+            nowMs.addAndGet(10_000L)
+            server.clockMs = nowMs.get()
+            engine.resolveConflict(conflictRes.pendingConflicts.single(), ConflictChoice.KEEP_LOCAL, listOf(rom))
+
+            val idxNode = server.getFile("Delta Sync/games/gba_33445566/states_index.json")
+            assertNotNull("Expected empty [] states_index.json uploaded to WebDAV", idxNode)
+            assertEquals(emptyList<RemoteSaveStateEntry>(), syncJson.decodeFromString<List<RemoteSaveStateEntry>>(idxNode!!.bytes.toString(Charsets.UTF_8)))
+
+            val next = engine.syncAll(listOf(rom), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+            assertEquals(0, next.conflicts)
+            assertEquals(0, next.downloaded)
+            assertFalse("Rejected iOS auto.svs must not be downloaded on next WebDAV sync", saves.stateFile(rom, "auto").exists())
+        }
+
+        // Case B: Non-MD5 WebDAV server with no prior baseline — local copy of same auto state ID is
+        // conservatively treated as locally modified so KEEP_LOCAL preserves it for an explicit prompt.
+        MockWebDavHttpServer().use { server ->
+            server.etagStyle = MockWebDavHttpServer.EtagStyle.NON_MD5_INODE
+            val nowMs = AtomicLong(1_700_000_400_000L)
+            server.clockMs = nowMs.get()
+            val dir = tempFolder.newFolder("webdavNonMd5Preserve")
+            val rom = makeRom(dir, "Golden_Sun.gba", "gba", 0x77889911L)
+            val saves = SaveFileManager(dir)
+            val header = SaveStateHeader("gba", "gba", 0x77889911L, 1000.0)
+            saves.writeSaveRam("LOCAL-SRM".toByteArray(), rom)
+            saves.saveRamFile(rom).setLastModified(nowMs.get())
+            saves.writeState(rom, "LOCAL-AUTO1".toByteArray(), header, null, SaveStateType.AUTO, id = "auto1")
+            saves.stateFile(rom, "auto1").setLastModified(nowMs.get())
+
+            server.seedFolder("Delta Sync/games/gba_77889911/states")
+            server.seedFile("Delta Sync/games/gba_77889911/save.srm", "CLOUD-SRM".toByteArray(), modifiedTimeMs = nowMs.get() + 5_000L)
+            server.seedFile(
+                "Delta Sync/games/gba_77889911/states/auto1.svs",
+                SaveStateContainer.encode("CLOUD-AUTO1".toByteArray(), header),
+                modifiedTimeMs = nowMs.get() + 5_000L,
+            )
+            server.seedFile(
+                "Delta Sync/games/gba_77889911/states_index.json",
+                syncPrettyJson.encodeToString(
+                    ListSerializer(RemoteSaveStateEntry.serializer()),
+                    listOf(RemoteSaveStateEntry("auto1", "auto", null, false, 1000L, nowMs.get() + 5_000L, "gba", "gba")),
+                ).toByteArray(Charsets.UTF_8),
+                mimeType = "application/json",
+                modifiedTimeMs = nowMs.get() + 5_000L,
+            )
+
+            val client = WebDavDriveClient(server.baseUrl, server.username, server.password, clock = { nowMs.get() }, baseBackoffMs = 1L)
+            val engine = GoogleDriveSyncEngine(
+                driveApi = client,
+                saveFileManager = saves,
+                baselineFile = File(dir, WEBDAV_SYNC_STATE_FILE_NAME),
+                isGameRunning = { false },
+                clock = { nowMs.get() },
+                provider = SyncProvider.WEBDAV,
+                expectedBaselineScope = client.normalizedBaseUrl,
+            )
+
+            val conflictRes = engine.syncAll(listOf(rom), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+            assertEquals(1, conflictRes.pendingConflicts.size)
+
+            nowMs.addAndGet(10_000L)
+            server.clockMs = nowMs.get()
+            engine.resolveConflict(conflictRes.pendingConflicts.single(), ConflictChoice.KEEP_LOCAL, listOf(rom))
+
+            // Local auto1 was preserved (not deleted) and remote index still contains auto1 -> next sync prompts explicitly!
+            assertTrue(saves.stateFile(rom, "auto1").isFile)
+            val next = engine.syncAll(listOf(rom), SyncOptions(conflictPolicy = ConflictPolicy.ASK))
+            assertEquals(1, next.pendingConflicts.size)
+            assertEquals(SyncConflictKind.SAVE_STATE, next.pendingConflicts.single().kind)
+            assertEquals("auto1", next.pendingConflicts.single().stateId)
         }
     }
 

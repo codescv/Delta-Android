@@ -238,6 +238,14 @@ class GoogleDriveSyncEngine(
                                 lastSyncedAtMs = now,
                             )
                             baselineModified = true
+                            discardRejectedCloudAutoStates(
+                                rom = rom,
+                                gameKey = conflict.gameKey,
+                                gameFolderId = gameFolderId,
+                                gameChildren = gameChildren,
+                                baseline = baseline,
+                                nowMs = now,
+                            )
                             val existingMeta = gameChildren[META_REMOTE_NAME]?.takeIf { !it.isFolder }
                             uploadGameMeta(
                                 gameFolderId = gameFolderId,
@@ -606,12 +614,127 @@ class GoogleDriveSyncEngine(
     }
 
     private fun invalidateLocalAutoStates(rom: RomEntry) {
-        val localAutoStates = saveFileManager.listStates(rom).filter { it.isAuto }
         if (!isGameRunning(rom)) {
             saveFileManager.deleteAutoStates(rom)
-            for (auto in localAutoStates) {
-                saveFileManager.deleteState(rom, auto.id, force = true)
+        }
+    }
+
+    /**
+     * Drops remote auto-states that changed alongside a rejected cloud `save.srm` (when local did
+     * not modify that same state ID) so the next sync cannot silently download a cloud auto-state
+     * that rolls back the user's kept battery save via auto-resume.
+     */
+    private suspend fun discardRejectedCloudAutoStates(
+        rom: RomEntry,
+        gameKey: String,
+        gameFolderId: String,
+        gameChildren: Map<String, DriveFile>,
+        baseline: MutableMap<String, SyncBaselineEntry>,
+        nowMs: Long,
+    ) {
+        val remoteIndexFile = gameChildren[STATES_INDEX_REMOTE_NAME]?.takeIf { !it.isFolder }
+        val remoteStatesFolder = gameChildren[STATES_FOLDER_NAME]?.takeIf { it.isFolder }
+        if (remoteIndexFile == null && remoteStatesFolder == null) return
+
+        val remoteStateChildren = if (remoteStatesFolder != null) {
+            indexByNameLatest(driveApi.listChildren(remoteStatesFolder.id).filter { !it.isFolder })
+        } else {
+            emptyMap()
+        }
+
+        val remoteEntries: List<RemoteSaveStateEntry> = if (remoteIndexFile != null) {
+            parseRemoteStatesIndex(driveApi.downloadFile(remoteIndexFile.id))
+        } else {
+            remoteStateChildren.values
+                .filter { it.name.endsWith(".svs", ignoreCase = true) }
+                .mapNotNull { file ->
+                    val id = file.name.dropLast(4)
+                    if (!isSafeStateId(id)) return@mapNotNull null
+                    RemoteSaveStateEntry(
+                        id = id,
+                        kind = inferStateKind(id),
+                        name = null,
+                        locked = false,
+                        createdAtMs = file.modifiedTimeMs,
+                        modifiedAtMs = file.modifiedTimeMs,
+                        coreId = rom.system.coreId,
+                        systemId = rom.systemId,
+                    )
+                }
+        }
+
+        val keptRemoteEntries = ArrayList<RemoteSaveStateEntry>(remoteEntries.size)
+        var droppedAny = false
+
+        for (entry in remoteEntries) {
+            if (!isSafeStateId(entry.id)) continue
+            if (!isAutoStateEntry(entry)) {
+                keptRemoteEntries.add(entry)
+                continue
             }
+
+            val svsRelPath = "games/$gameKey/$STATES_FOLDER_NAME/${entry.id}.svs"
+            val pngRelPath = "games/$gameKey/$STATES_FOLDER_NAME/${entry.id}.png"
+            val remoteSvs = remoteStateChildren["${entry.id}.svs"]
+            val prev = baseline[svsRelPath]
+            val remoteChanged = if (remoteSvs != null) {
+                if (prev != null) {
+                    !isRemoteUnchanged(remoteSvs, prev)
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+
+            if (!remoteChanged) {
+                keptRemoteEntries.add(entry)
+                continue
+            }
+
+            val localStateFile = saveFileManager.stateFile(rom, entry.id)
+            val localExists = localStateFile.isFile
+            val localModified = if (localExists) {
+                val localMd5 = md5Hex(localStateFile)
+                if (prev != null) {
+                    !localMd5.equals(prev.localMd5, ignoreCase = true)
+                } else {
+                    val remoteMd5 = remoteSvs?.md5Checksum
+                    // On non-MD5 WebDAV servers where no baseline exists, conservatively treat an
+                    // existing local copy as modified so the next sync prompts explicitly.
+                    remoteMd5 == null || !localMd5.equals(remoteMd5, ignoreCase = true)
+                }
+            } else {
+                false
+            }
+
+            if (localModified) {
+                // Both sides modified this auto-state: preserve it so the next sync prompts explicitly.
+                keptRemoteEntries.add(entry)
+                continue
+            }
+
+            // Remote auto-state was updated alongside the rejected cloud SRAM while local did not
+            // modify it: drop from remote index & baseline and clear any stale local copy.
+            droppedAny = true
+            baseline.remove(svsRelPath)
+            baseline.remove(pngRelPath)
+            if (localExists && !isGameRunning(rom)) {
+                saveFileManager.deleteState(rom, entry.id, force = true)
+            }
+        }
+
+        if (droppedAny) {
+            val updatedIndex = normalizeStateEntries(keptRemoteEntries)
+            val indexBytes = syncPrettyJson.encodeToString(updatedIndex).toByteArray(Charsets.UTF_8)
+            driveApi.uploadFile(
+                parentId = gameFolderId,
+                name = STATES_INDEX_REMOTE_NAME,
+                mimeType = "application/json",
+                content = indexBytes,
+                existingFileId = remoteIndexFile?.id,
+                modifiedTimeMs = nowMs,
+            )
         }
     }
 
@@ -689,6 +812,8 @@ class GoogleDriveSyncEngine(
 
         // 1. Battery SRAM save (`save.srm`)
         var srmDownloaded = false
+        var srmDeferred = false
+        var hasNonDeferredData = false
         if (options.syncBatterySaves) {
             val localSrm = saveFileManager.saveRamFile(rom)
             val remoteSrm = gameChildren[SAVE_RAM_REMOTE_NAME]?.takeIf { !it.isFolder }
@@ -706,6 +831,7 @@ class GoogleDriveSyncEngine(
             )
             recordOutcome(outcome)
             if (outcome == FileSyncOutcome.DEFERRED_CONFLICT && remoteSrm != null) {
+                srmDeferred = true
                 pendingConflicts += SyncConflict(
                     id = relPath,
                     gameKey = gameKey,
@@ -725,6 +851,12 @@ class GoogleDriveSyncEngine(
                     remoteParentFolderId = gameFolder.id,
                     remoteGameFolderId = gameFolder.id,
                 )
+            }
+            if (outcome != FileSyncOutcome.NONE &&
+                outcome != FileSyncOutcome.LOCAL_DELETED &&
+                outcome != FileSyncOutcome.DEFERRED_CONFLICT
+            ) {
+                hasNonDeferredData = true
             }
             srmDownloaded = outcome == FileSyncOutcome.DOWNLOADED || outcome == FileSyncOutcome.DOWNLOADED_CONFLICT
         }
@@ -781,26 +913,45 @@ class GoogleDriveSyncEngine(
             val merged = mergeStateIndices(localRemoteEntries, remoteEntries, options.conflictPolicy)
             val locallyDeletedStateIds = HashSet<String>()
             val conflictedStateIds = HashSet<String>()
+            val deferredAutoStateIds = HashSet<String>()
 
             if (merged.isNotEmpty() || remoteStatesFolderExisting != null) {
-                val remoteStatesFolder = remoteStatesFolderExisting
-                    ?: driveApi.findOrCreateFolder(STATES_FOLDER_NAME, parentId = gameFolder.id)
-                val remoteStateChildren = remoteStateChildrenPreFetched
-                    ?: indexByNameLatest(driveApi.listChildren(remoteStatesFolder.id).filter { !it.isFolder })
+                var remoteStatesFolder: DriveFile? = remoteStatesFolderExisting
+                var remoteStateChildren: Map<String, DriveFile>? = remoteStateChildrenPreFetched
+                suspend fun ensureRemoteStatesChildren(): Pair<DriveFile, Map<String, DriveFile>> {
+                    val folder = remoteStatesFolder
+                        ?: driveApi.findOrCreateFolder(STATES_FOLDER_NAME, parentId = gameFolder.id)
+                            .also { remoteStatesFolder = it }
+                    val children = remoteStateChildren
+                        ?: indexByNameLatest(driveApi.listChildren(folder.id).filter { !it.isFolder })
+                            .also { remoteStateChildren = it }
+                    return folder to children
+                }
 
                 for (entry in merged) {
                     if (!isSafeStateId(entry.id)) continue
 
+                    // While `save.srm` has a deferred conflict, defer auto-state transfers in both
+                    // directions (both `.svs` and `.png`) so the device never pairs a local `.srm`
+                    // with a cloud auto-state or pushes a stale local auto-state to the cloud.
+                    if (srmDeferred && isAutoStateEntry(entry)) {
+                        deferredAutoStateIds.add(entry.id)
+                        skipped++
+                        continue
+                    }
+
+                    val (statesFolder, stateChildren) = ensureRemoteStatesChildren()
+
                     // State payload: local `<id>.state` <-> remote `states/<id>.svs`
                     val localStateFile = saveFileManager.stateFile(rom, entry.id)
                     val remoteStateName = "${entry.id}.svs"
-                    val remoteStateFile = remoteStateChildren[remoteStateName]
+                    val remoteStateFile = stateChildren[remoteStateName]
                     val stateRelPath = "games/$gameKey/$STATES_FOLDER_NAME/$remoteStateName"
                     val stateOutcome = syncSingleFile(
                         rom = rom,
                         localFile = localStateFile,
                         remoteFile = remoteStateFile,
-                        parentFolderId = remoteStatesFolder.id,
+                        parentFolderId = statesFolder.id,
                         remoteName = remoteStateName,
                         mimeType = "application/octet-stream",
                         relativePath = stateRelPath,
@@ -831,7 +982,7 @@ class GoogleDriveSyncEngine(
                             remoteDeviceName = fetchRemoteDeviceName(),
                             remoteFileId = remoteStateFile.id,
                             remoteMd5 = remoteStateFile.md5Checksum,
-                            remoteParentFolderId = remoteStatesFolder.id,
+                            remoteParentFolderId = statesFolder.id,
                             remoteGameFolderId = gameFolder.id,
                         )
                         // Defer associated `.png` thumbnail alongside the conflicting `.svs`.
@@ -842,7 +993,7 @@ class GoogleDriveSyncEngine(
                     // Never prompt separately for `.png`; follow the winning side of its `.svs` (or newest).
                     val localPngFile = saveFileManager.screenshotFile(rom, entry.id)
                     val remotePngName = "${entry.id}.png"
-                    val remotePngFile = remoteStateChildren[remotePngName]
+                    val remotePngFile = stateChildren[remotePngName]
                     if (localPngFile.isFile || remotePngFile != null) {
                         val pngRelPath = "games/$gameKey/$STATES_FOLDER_NAME/$remotePngName"
                         val pngPolicy = when {
@@ -858,7 +1009,7 @@ class GoogleDriveSyncEngine(
                             rom = rom,
                             localFile = localPngFile,
                             remoteFile = remotePngFile,
-                            parentFolderId = remoteStatesFolder.id,
+                            parentFolderId = statesFolder.id,
                             remoteName = remotePngName,
                             mimeType = "image/png",
                             relativePath = pngRelPath,
@@ -875,13 +1026,16 @@ class GoogleDriveSyncEngine(
                     merged.filter { it.id !in locallyDeletedStateIds }
                 }
 
-                // Preserve local metadata for deferred-conflict states until the user resolves them.
-                val localIndexEntries = if (conflictedStateIds.isEmpty()) {
+                val deferredStateIds = conflictedStateIds + deferredAutoStateIds
+
+                // Preserve untouched local metadata for deferred/conflicted states (dropping
+                // remote-only deferred auto-states via mapNotNull so no dangling IDs are written).
+                val localIndexEntries = if (deferredStateIds.isEmpty()) {
                     finalMerged
                 } else {
                     normalizeStateEntries(
-                        finalMerged.map { entry ->
-                            if (entry.id in conflictedStateIds) localById[entry.id] ?: entry else entry
+                        finalMerged.mapNotNull { entry ->
+                            if (entry.id in deferredStateIds) localById[entry.id] else entry
                         },
                     )
                 }
@@ -897,43 +1051,45 @@ class GoogleDriveSyncEngine(
                     }
                 }
 
-                // Preserve remote metadata for deferred-conflict states until the user resolves them.
-                val remoteIndexEntries = if (conflictedStateIds.isEmpty()) {
+                // Preserve untouched remote metadata for deferred/conflicted states (dropping
+                // local-only deferred auto-states via mapNotNull so no dangling IDs are uploaded).
+                val remoteIndexEntries = if (deferredStateIds.isEmpty()) {
                     finalMerged
                 } else {
                     normalizeStateEntries(
-                        finalMerged.map { entry ->
-                            if (entry.id in conflictedStateIds) remoteById[entry.id] ?: entry else entry
+                        finalMerged.mapNotNull { entry ->
+                            if (entry.id in deferredStateIds) remoteById[entry.id] else entry
                         },
                     )
                 }
 
-                // Upload merged `states_index.json` only when missing remotely or semantically changed
-                // (avoids cross-platform ping-pong with iOS's compact sortedKeys JSON formatting).
-                if (remoteIndexEntries.isNotEmpty() || remoteIndexFile != null) {
-                    val semanticallyChanged = remoteIndexFile == null || remoteIndexEntries != normalizedRemoteEntries
-                    if (semanticallyChanged) {
-                        val mergedBytes = syncPrettyJson.encodeToString(remoteIndexEntries).toByteArray(Charsets.UTF_8)
-                        driveApi.uploadFile(
-                            parentId = gameFolder.id,
-                            name = STATES_INDEX_REMOTE_NAME,
-                            mimeType = "application/json",
-                            content = mergedBytes,
-                            existingFileId = remoteIndexFile?.id,
-                            modifiedTimeMs = clock.nowMs(),
-                        )
-                    }
+                // Upload merged `states_index.json` only when missing remotely with non-deferred
+                // states, or when semantically changed (avoids cross-platform ping-pong and
+                // ensures deferred-only syncs perform 0 uploads).
+                val hasNonDeferredStates = finalMerged.any { it.id !in deferredStateIds }
+                if (hasNonDeferredStates) {
+                    hasNonDeferredData = true
+                }
+                val shouldUploadRemoteIndex = (remoteIndexFile == null && hasNonDeferredStates) ||
+                    (remoteIndexFile != null && remoteIndexEntries != normalizedRemoteEntries)
+                if (shouldUploadRemoteIndex) {
+                    val mergedBytes = syncPrettyJson.encodeToString(remoteIndexEntries).toByteArray(Charsets.UTF_8)
+                    driveApi.uploadFile(
+                        parentId = gameFolder.id,
+                        name = STATES_INDEX_REMOTE_NAME,
+                        mimeType = "application/json",
+                        content = mergedBytes,
+                        existingFileId = remoteIndexFile?.id,
+                        modifiedTimeMs = clock.nowMs(),
+                    )
                 }
             }
         }
 
-        // 3. Game metadata (`meta.json`) — create if missing or update when anything was uploaded.
+        // 3. Game metadata (`meta.json`) — create if missing or update when anything was uploaded,
+        //    but avoid writing meta.json on a purely deferred-conflict pass (0 uploads).
         val existingMeta = gameChildren[META_REMOTE_NAME]?.takeIf { !it.isFolder }
-        val hasAnySyncedArtifact = saveFileManager.hasSaveRam(rom) ||
-            saveFileManager.listStates(rom).isNotEmpty() ||
-            gameChildren.containsKey(SAVE_RAM_REMOTE_NAME) ||
-            gameChildren.containsKey(STATES_INDEX_REMOTE_NAME)
-        if (hasAnySyncedArtifact && (existingMeta == null || anyUploadedForGame)) {
+        if (hasNonDeferredData && (existingMeta == null || anyUploadedForGame)) {
             uploadGameMeta(
                 gameFolderId = gameFolder.id,
                 existingMetaId = existingMeta?.id,
@@ -1002,9 +1158,7 @@ class GoogleDriveSyncEngine(
         // Case B: Remote only -> check for local deletion vs download (unless game is running)
         if (!localExists && remoteFile != null) {
             val prev = baseline[relativePath]
-            if (prev != null && remoteFile.md5Checksum != null &&
-                remoteFile.md5Checksum.equals(prev.remoteMd5, ignoreCase = true)
-            ) {
+            if (prev != null && isRemoteUnchanged(remoteFile, prev)) {
                 // Previously synced file was deleted locally and remote hasn't changed -> do not resurrect.
                 baseline.remove(relativePath)
                 return FileSyncOutcome.LOCAL_DELETED
@@ -1054,9 +1208,20 @@ class GoogleDriveSyncEngine(
 
         val prev = baseline[relativePath]
         val localChanged = prev == null || !localMd5.equals(prev.localMd5, ignoreCase = true)
-        val remoteChanged = prev == null ||
-            (remoteMd5 != null && !remoteMd5.equals(prev.remoteMd5, ignoreCase = true)) ||
-            (remoteMd5 == null && remote.modifiedTimeMs != prev.remoteModifiedTimeMs)
+        val remoteChanged = prev == null || !isRemoteUnchanged(remote, prev)
+
+        // Neither side changed since baseline (e.g. non-MD5 WebDAV servers where remoteMd5 == null).
+        if (!localChanged && !remoteChanged) {
+            baseline[relativePath] = SyncBaselineEntry(
+                driveFileId = remote.id,
+                localMd5 = localMd5,
+                remoteMd5 = remoteMd5 ?: localMd5,
+                localMtimeMs = localMtime,
+                remoteModifiedTimeMs = remote.modifiedTimeMs,
+                lastSyncedAtMs = now,
+            )
+            return FileSyncOutcome.SKIPPED
+        }
 
         // Fast-forward: only local changed -> upload
         if (localChanged && !remoteChanged) {
@@ -1275,6 +1440,20 @@ class GoogleDriveSyncEngine(
             return merged.sortedWith(
                 compareByDescending<RemoteSaveStateEntry> { it.modifiedAtMs }.thenBy { it.id },
             )
+        }
+
+        private fun isAutoStateEntry(entry: RemoteSaveStateEntry): Boolean =
+            entry.kind == SaveStateInfo.KIND_AUTO ||
+                entry.id == "auto" ||
+                entry.id in SaveFileManager.AUTO_IDS
+
+        private fun isRemoteUnchanged(remote: DriveFile, prev: SyncBaselineEntry): Boolean {
+            val remoteMd5 = remote.md5Checksum
+            return if (remoteMd5 != null) {
+                remoteMd5.equals(prev.remoteMd5, ignoreCase = true)
+            } else {
+                remote.modifiedTimeMs > 0L && remote.modifiedTimeMs == prev.remoteModifiedTimeMs
+            }
         }
 
         private fun inferStateKind(id: String): String = when {

@@ -323,7 +323,20 @@ class SaveFileManager(val root: File) {
         return a
     }
 
-    fun deleteAutoStates(rom: RomEntry) = AUTO_IDS.forEach { deleteState(rom, it) }
+    @Synchronized
+    fun deleteAutoStates(rom: RomEntry) {
+        val ids = LinkedHashSet<String>()
+        ids.addAll(AUTO_IDS)
+        ids.add("auto")
+        for (entry in readStateIndex(rom)) {
+            if (entry.isAuto || entry.id == "auto") {
+                ids.add(entry.id)
+            }
+        }
+        for (id in ids) {
+            deleteState(rom, id, force = true)
+        }
+    }
 
     fun latestScreenshot(rom: RomEntry): File? =
         listStates(rom).firstOrNull { screenshotFile(rom, it.id).isFile }?.let { screenshotFile(rom, it.id) }
