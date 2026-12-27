@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Version 2.0.5 tracked the iOS Delta release this port is based on; later
 versions are Android-only updates.
 
+## [2.3.4] - 2026-12-27
+
+### Fixed
+
+- **Cloud save sync tombstones across Google Drive and WebDAV**: Locally deleted, invalidated, or rejected save states (`auto1`/`auto2`/`quick` and `.png` thumbnails) now record remote tombstones keyed on cloud MD5 or modification time rather than dropping baseline entries. Recreated slots upload cleanly without spurious conflicts or progress rollbacks, deleted slots and stale thumbnails stay gone, and genuine updates from another device still sync normally.
+- **Serialized game start/stop lifecycle**: Added a process-wide `SessionLifecycleCoordinator` so rapid game exits and launches never race on the single active Libretro core, library auto-save previews wait for teardown to complete, mid-launch cancellation aborts cleanly without a false launch error or core leak, and running-game sync guards are reference-counted per session.
+- **Synchronous app-switch suspend and atomic save writes**: `ON_STOP` now marks suspension synchronously on the main thread with a monotonic token invalidated by `ON_START` or `stop()`, preventing fast app switches from freezing gameplay. Background suspend persistence and stop serialization now skip redundant auto-saves when no new frames ran, and `SaveFileManager.atomicWrite` uses unique temp files and atomic moves without destructive target deletion fallbacks.
+
 ## [2.3.3] - 2026-12-24
 
 ### Fixed

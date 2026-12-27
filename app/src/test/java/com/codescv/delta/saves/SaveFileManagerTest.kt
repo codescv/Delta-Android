@@ -10,6 +10,11 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class SaveFileManagerTest {
     @get:Rule val tmp = TemporaryFolder()
@@ -175,5 +180,158 @@ class SaveFileManagerTest {
         m.stateFile(rom, "auto").writeBytes(byteArrayOf(9, 9))
         m.deleteAutoStates(rom)
         assertFalse(m.stateFile(rom, "auto").exists())
+    }
+
+    @Test
+    fun markRunningIsRefCountedAndNeverUnderflows() {
+        val m = SaveFileManager(tmp.root)
+        val rom2 = RomEntry(File(tmp.root, "ROMs/Metroid.gba").absolutePath, "gba", 1024, 0x1234L)
+
+        assertFalse(m.isRunning(rom))
+        m.markRunning(rom, true)
+        m.markRunning(rom, true)
+        m.markRunning(rom2, true)
+        assertTrue(m.isRunning(rom))
+        assertTrue(m.isRunning(rom2))
+
+        // First release decrements 2 -> 1; rom must still be marked running!
+        m.markRunning(rom, false)
+        assertTrue("rom must remain running until all claims are released", m.isRunning(rom))
+        assertTrue(m.isRunning(rom2))
+
+        // Second release decrements 1 -> 0.
+        m.markRunning(rom, false)
+        assertFalse(m.isRunning(rom))
+        assertTrue(m.isRunning(rom2))
+
+        // Extra release must not underflow into a negative count.
+        m.markRunning(rom, false)
+        m.markRunning(rom, true)
+        assertTrue("markRunning(true) after extra false must immediately report running", m.isRunning(rom))
+        m.markRunning(rom, false)
+        m.markRunning(rom2, false)
+        assertFalse(m.isRunning(rom))
+        assertFalse(m.isRunning(rom2))
+    }
+
+    @Test
+    fun atomicWrite_concurrentStressTest_neverCorruptsDeletesOrLeavesTempFiles() {
+        val dir = tmp.newFolder("atomicStress")
+        val target = File(dir, "save.srm")
+        val payloadSize = 4096
+        SaveFileManager.atomicWrite(target, ByteArray(payloadSize) { 0x11 })
+
+        val writerCount = 12
+        val readerCount = 4
+        val iterationsPerWriter = 40
+        val pool = Executors.newFixedThreadPool(writerCount + readerCount)
+        val startGate = CountDownLatch(1)
+        val writersDone = CountDownLatch(writerCount)
+        val stopReaders = AtomicBoolean(false)
+        val failure = AtomicReference<Throwable?>(null)
+
+        try {
+            for (w in 0 until writerCount) {
+                pool.submit {
+                    try {
+                        startGate.await(5, TimeUnit.SECONDS)
+                        for (i in 0 until iterationsPerWriter) {
+                            val marker = ((w * 31 + i) and 0x7F).coerceAtLeast(1).toByte()
+                            val bytes = ByteArray(payloadSize) { marker }
+                            SaveFileManager.atomicWrite(target, bytes)
+                        }
+                    } catch (t: Throwable) {
+                        failure.compareAndSet(null, t)
+                    } finally {
+                        writersDone.countDown()
+                    }
+                }
+            }
+            for (r in 0 until readerCount) {
+                pool.submit {
+                    try {
+                        startGate.await(5, TimeUnit.SECONDS)
+                        while (!stopReaders.get() && failure.get() == null) {
+                            assertTrue("target disappeared during concurrent atomicWrite", target.isFile)
+                            val data = target.readBytes()
+                            assertEquals("truncated/corrupted read size", payloadSize, data.size)
+                            val first = data[0]
+                            for (b in data) {
+                                if (b != first) {
+                                    throw AssertionError("torn/mixed bytes observed during concurrent atomicWrite")
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        failure.compareAndSet(null, t)
+                    }
+                }
+            }
+
+            startGate.countDown()
+            assertTrue("Writers timed out", writersDone.await(30, TimeUnit.SECONDS))
+            stopReaders.set(true)
+        } finally {
+            pool.shutdown()
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS))
+        }
+
+        failure.get()?.let { throw AssertionError("Concurrent atomicWrite failed", it) }
+        assertTrue(target.isFile)
+        val leftovers = dir.listFiles { f -> f.name.endsWith(".tmp") }.orEmpty()
+        assertEquals("No leftover .tmp files should remain", emptyList<String>(), leftovers.map { it.name })
+    }
+
+    @Test
+    fun concurrentWriteStateAndSaveRam_neverCorruptsIndexOrPayloads() {
+        val m = SaveFileManager(tmp.root)
+        val threadCount = 8
+        val iterations = 20
+        val pool = Executors.newFixedThreadPool(threadCount)
+        val startGate = CountDownLatch(1)
+        val done = CountDownLatch(threadCount)
+        val failure = AtomicReference<Throwable?>(null)
+
+        try {
+            for (t in 0 until threadCount) {
+                pool.submit {
+                    try {
+                        startGate.await(5, TimeUnit.SECONDS)
+                        for (i in 0 until iterations) {
+                            val marker = ((t * 17 + i) and 0x7F).coerceAtLeast(1).toByte()
+                            val payload = ByteArray(1024) { marker }
+                            m.writeSaveRam(payload, rom)
+                            val info = m.writeState(rom, payload, header, byteArrayOf(marker, marker), SaveStateType.AUTO)
+                            assertTrue(info.id in SaveFileManager.AUTO_IDS)
+                            val states = m.listStates(rom)
+                            assertTrue(states.isNotEmpty())
+                        }
+                    } catch (e: Throwable) {
+                        failure.compareAndSet(null, e)
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            startGate.countDown()
+            assertTrue(done.await(30, TimeUnit.SECONDS))
+        } finally {
+            pool.shutdown()
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS))
+        }
+
+        failure.get()?.let { throw AssertionError("Concurrent SaveFileManager operations failed", it) }
+        val autos = m.sections(rom)[SaveStateType.AUTO]!!
+        assertEquals(setOf("auto1", "auto2"), autos.map { it.id }.toSet())
+        for (id in SaveFileManager.AUTO_IDS) {
+            val (_, decoded) = m.readState(rom, id)
+            assertEquals(1024, decoded.size)
+            assertTrue("Decoded state $id must be uniform (not torn)", decoded.all { it == decoded[0] })
+        }
+        val sram = m.readSaveRam(rom)!!
+        assertEquals(1024, sram.size)
+        assertTrue("SRAM must be uniform (not torn)", sram.all { it == sram[0] })
+        val stateDirLeftovers = m.stateDirectory(rom).listFiles { f -> f.name.endsWith(".tmp") }.orEmpty()
+        assertEquals(emptyList<String>(), stateDirLeftovers.map { it.name })
     }
 }

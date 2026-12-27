@@ -331,18 +331,10 @@ class GoogleDriveSyncEngine(
                                         lastSyncedAtMs = now,
                                     )
                                 }
-                            } else if (remotePngFile?.md5Checksum != null) {
-                                // Local state has no thumbnail; record baseline so next sync won't resurrect cloud's thumbnail.
-                                baseline[pngRelPath] = SyncBaselineEntry(
-                                    driveFileId = remotePngFile.id,
-                                    localMd5 = "",
-                                    remoteMd5 = remotePngFile.md5Checksum,
-                                    localMtimeMs = 0L,
-                                    remoteModifiedTimeMs = remotePngFile.modifiedTimeMs,
-                                    lastSyncedAtMs = now,
-                                )
                             } else {
-                                baseline.remove(pngRelPath)
+                                // Local state has no thumbnail; record tombstone so next sync won't resurrect cloud's thumbnail
+                                // (supports both Google Drive MD5 and non-MD5 WebDAV modifiedTimeMs).
+                                recordRemoteTombstone(baseline, pngRelPath, remotePngFile, now)
                             }
 
                             // Update remote `states_index.json` and `meta.json`.
@@ -715,10 +707,11 @@ class GoogleDriveSyncEngine(
             }
 
             // Remote auto-state was updated alongside the rejected cloud SRAM while local did not
-            // modify it: drop from remote index & baseline and clear any stale local copy.
+            // modify it: drop from remote index, record remote tombstones (since Drive/WebDAV
+            // retains the physical blobs), and clear any stale local copy.
             droppedAny = true
-            baseline.remove(svsRelPath)
-            baseline.remove(pngRelPath)
+            recordRemoteTombstone(baseline, svsRelPath, remoteSvs, nowMs)
+            recordRemoteTombstone(baseline, pngRelPath, remoteStateChildren["${entry.id}.png"], nowMs)
             if (localExists && !isGameRunning(rom)) {
                 saveFileManager.deleteState(rom, entry.id, force = true)
             }
@@ -961,7 +954,12 @@ class GoogleDriveSyncEngine(
                     recordOutcome(stateOutcome)
                     if (stateOutcome == FileSyncOutcome.LOCAL_DELETED) {
                         locallyDeletedStateIds.add(entry.id)
-                        baseline.remove("games/$gameKey/$STATES_FOLDER_NAME/${entry.id}.png")
+                        recordRemoteTombstone(
+                            baseline = baseline,
+                            relativePath = "games/$gameKey/$STATES_FOLDER_NAME/${entry.id}.png",
+                            remote = stateChildren["${entry.id}.png"],
+                            nowMs = clock.nowMs(),
+                        )
                         continue
                     }
                     if (stateOutcome == FileSyncOutcome.DEFERRED_CONFLICT && remoteStateFile != null) {
@@ -996,27 +994,33 @@ class GoogleDriveSyncEngine(
                     val remotePngFile = stateChildren[remotePngName]
                     if (localPngFile.isFile || remotePngFile != null) {
                         val pngRelPath = "games/$gameKey/$STATES_FOLDER_NAME/$remotePngName"
-                        val pngPolicy = when {
-                            stateOutcome == FileSyncOutcome.UPLOADED || stateOutcome == FileSyncOutcome.UPLOADED_CONFLICT ->
-                                ConflictPolicy.PREFER_LOCAL
-                            stateOutcome == FileSyncOutcome.DOWNLOADED || stateOutcome == FileSyncOutcome.DOWNLOADED_CONFLICT ->
-                                ConflictPolicy.PREFER_CLOUD
-                            options.conflictPolicy == ConflictPolicy.ASK ->
-                                ConflictPolicy.NEWEST_WINS
-                            else -> options.conflictPolicy
+                        if (stateOutcome == FileSyncOutcome.UPLOADED_CONFLICT && !localPngFile.isFile && remotePngFile != null) {
+                            // Local won the save-state conflict without a thumbnail; tombstone the stale remote `.png`
+                            // so it is not downloaded alongside the winning local state.
+                            recordRemoteTombstone(baseline, pngRelPath, remotePngFile, clock.nowMs())
+                        } else {
+                            val pngPolicy = when {
+                                stateOutcome == FileSyncOutcome.UPLOADED || stateOutcome == FileSyncOutcome.UPLOADED_CONFLICT ->
+                                    ConflictPolicy.PREFER_LOCAL
+                                stateOutcome == FileSyncOutcome.DOWNLOADED || stateOutcome == FileSyncOutcome.DOWNLOADED_CONFLICT ->
+                                    ConflictPolicy.PREFER_CLOUD
+                                options.conflictPolicy == ConflictPolicy.ASK ->
+                                    ConflictPolicy.NEWEST_WINS
+                                else -> options.conflictPolicy
+                            }
+                            val pngOutcome = syncSingleFile(
+                                rom = rom,
+                                localFile = localPngFile,
+                                remoteFile = remotePngFile,
+                                parentFolderId = statesFolder.id,
+                                remoteName = remotePngName,
+                                mimeType = "image/png",
+                                relativePath = pngRelPath,
+                                baseline = baseline,
+                                conflictPolicy = pngPolicy,
+                            )
+                            recordOutcome(pngOutcome)
                         }
-                        val pngOutcome = syncSingleFile(
-                            rom = rom,
-                            localFile = localPngFile,
-                            remoteFile = remotePngFile,
-                            parentFolderId = statesFolder.id,
-                            remoteName = remotePngName,
-                            mimeType = "image/png",
-                            relativePath = pngRelPath,
-                            baseline = baseline,
-                            conflictPolicy = pngPolicy,
-                        )
-                        recordOutcome(pngOutcome)
                     }
                 }
 
@@ -1160,7 +1164,9 @@ class GoogleDriveSyncEngine(
             val prev = baseline[relativePath]
             if (prev != null && isRemoteUnchanged(remoteFile, prev)) {
                 // Previously synced file was deleted locally and remote hasn't changed -> do not resurrect.
-                baseline.remove(relativePath)
+                // Keep a tombstone keyed to the remote version because Drive/WebDAV retains the physical blob;
+                // recreating a deterministic slot (`auto1`/`auto2`/`quick`) locally later will fast-forward upload.
+                recordRemoteTombstone(baseline, relativePath, remoteFile, now)
                 return FileSyncOutcome.LOCAL_DELETED
             }
             if (isGameRunning(rom)) {
@@ -1447,9 +1453,34 @@ class GoogleDriveSyncEngine(
                 entry.id == "auto" ||
                 entry.id in SaveFileManager.AUTO_IDS
 
+        /**
+         * Records a local-deletion tombstone keyed to [remote]'s current version (`md5Checksum` on
+         * Google Drive / MD5 WebDAV, or `modifiedTimeMs` on non-MD5 WebDAV) because [DriveApi]
+         * retains the physical remote blob. If [remote] has neither identifier, removes the entry.
+         */
+        private fun recordRemoteTombstone(
+            baseline: MutableMap<String, SyncBaselineEntry>,
+            relativePath: String,
+            remote: DriveFile?,
+            nowMs: Long,
+        ) {
+            if (remote != null && (!remote.md5Checksum.isNullOrEmpty() || remote.modifiedTimeMs > 0L)) {
+                baseline[relativePath] = SyncBaselineEntry(
+                    driveFileId = remote.id,
+                    localMd5 = "",
+                    remoteMd5 = remote.md5Checksum ?: "",
+                    localMtimeMs = 0L,
+                    remoteModifiedTimeMs = remote.modifiedTimeMs,
+                    lastSyncedAtMs = nowMs,
+                )
+            } else {
+                baseline.remove(relativePath)
+            }
+        }
+
         private fun isRemoteUnchanged(remote: DriveFile, prev: SyncBaselineEntry): Boolean {
             val remoteMd5 = remote.md5Checksum
-            return if (remoteMd5 != null) {
+            return if (!remoteMd5.isNullOrEmpty()) {
                 remoteMd5.equals(prev.remoteMd5, ignoreCase = true)
             } else {
                 remote.modifiedTimeMs > 0L && remote.modifiedTimeMs == prev.remoteModifiedTimeMs

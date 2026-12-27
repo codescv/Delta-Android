@@ -105,12 +105,21 @@ import com.codescv.delta.skins.procedural.ProceduralSkinArtwork
 import com.codescv.delta.ui.DeltaNavigator
 import com.codescv.delta.ui.theme.DeltaColors
 import com.codescv.delta.ui.theme.DeltaType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 import com.codescv.delta.skins.Box as SkinBox
+
+private const val SESSION_STARTING = 0
+private const val SESSION_ACTIVE = 1
+private const val SESSION_DISPOSED = 2
 
 /** The controller skin active for the current orientation. */
 sealed interface ActiveSkin {
@@ -231,7 +240,9 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
     val density = LocalDensity.current
     val ui = remember(rom.id) { GameUiState() }
     var session by remember(rom.id) { mutableStateOf<EmulatorSession?>(null) }
-    val sessionHolder = remember(rom.id) { arrayOfNulls<EmulatorSession>(1) }
+    val sessionHolder = remember(rom.id) { AtomicReference<EmulatorSession?>(null) }
+    val sessionLifecycleState = remember(rom.id) { AtomicInteger(SESSION_STARTING) }
+    val sessionPublished = remember(rom.id) { AtomicBoolean(false) }
     val glView = remember(rom.id) { arrayOfNulls<GameSurfaceView>(1) }
     var sourceSize by remember(rom.id) { mutableStateOf(defaultSource(rom.system)) }
 
@@ -289,30 +300,57 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
             }
         }
         try {
-            withContext(Dispatchers.IO) { s.start(resumeStateId, p.cheatsByROM[rom.id].orEmpty()) }
-            sessionHolder[0] = s
+            val started = container.sessionLifecycle.startSession(
+                session = s,
+                isDisposed = { sessionLifecycleState.get() == SESSION_DISPOSED },
+                onStart = { it.start(resumeStateId, p.cheatsByROM[rom.id].orEmpty()) },
+                tryCommitActive = {
+                    sessionHolder.set(it)
+                    if (sessionLifecycleState.compareAndSet(SESSION_STARTING, SESSION_ACTIVE)) {
+                        true
+                    } else {
+                        sessionHolder.set(null)
+                        false
+                    }
+                },
+                onAbortStop = { it.stop(writeAutoSave = false) },
+            )
+            if (!started) return@LaunchedEffect
             session = s
+            sessionPublished.set(true)
             ui.fastForwardMultiplier = s.fastForward.multiplier
             if (s.baseWidth > 0 && s.baseHeight > 0) sourceSize = s.baseWidth.toFloat() to s.baseHeight.toFloat()
             glView[0]?.renderer?.session = s
             container.library.markPlayed(rom)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
-            navigator.launchError = e.message ?: e.toString()
-            navigator.exitGame()
+            if (sessionLifecycleState.get() != SESSION_DISPOSED && isActive) {
+                navigator.launchError = e.message ?: e.toString()
+                navigator.exitGame()
+            }
         }
     }
     DisposableEffect(rom.id) {
         onDispose {
             GameInputRouter.handler = null
-            val s = sessionHolder[0]
-            sessionHolder[0] = null
-            if (s != null) {
-                container.ioScope.launch {
-                    s.stop()
-                    // The auto save (and its screenshot) now exist: refresh Continue Playing.
-                    container.library.bumpCovers()
-                    container.sync.triggerAutoSync("game_closed", debounce = false)
-                }
+            glView[0]?.renderer?.session = null
+            val prevState = sessionLifecycleState.getAndSet(SESSION_DISPOSED)
+            val s = sessionHolder.getAndSet(null)
+            if (prevState == SESSION_ACTIVE && s != null) {
+                val writeAutoSave = sessionPublished.get()
+                s.prepareStop()
+                container.sessionLifecycle.stopAsync(
+                    scope = container.ioScope,
+                    onStop = { s.stop(writeAutoSave = writeAutoSave) },
+                    onAfterStop = {
+                        if (writeAutoSave) {
+                            // The auto save (and its screenshot) now exist: refresh Continue Playing.
+                            container.library.bumpCovers()
+                            container.sync.triggerAutoSync("game_closed", debounce = false)
+                        }
+                    },
+                )
             }
         }
     }
@@ -367,8 +405,9 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
             val s = session ?: return@LifecycleEventObserver
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
+                    val token = s.beginSuspend()
                     if (ui.frozenFrame == null) ui.frozenFrame = s.snapshotFrame()?.asImageBitmap()
-                    container.ioScope.launch { s.suspend() }
+                    container.ioScope.launch { s.persistSuspendState(token) }
                     glView[0]?.onPause()
                 }
                 Lifecycle.Event.ON_START -> {
@@ -479,7 +518,7 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
                 factory = { ctx ->
                     GameSurfaceView(ctx).also { v ->
                         glView[0] = v
-                        v.renderer.session = sessionHolder[0]
+                        v.renderer.session = sessionHolder.get()
                     }
                 },
                 modifier = Modifier.fillMaxSize(),
@@ -535,22 +574,22 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
                         haptics[0] = h
                         surface.tracker.listener = object : GamepadTouchTracker.Listener {
                             override fun onButtonsChanged(buttons: Set<VirtualButton>) {
-                                sessionHolder[0]?.setTouchButtons(buttons)
+                                sessionHolder.get()?.setTouchButtons(buttons)
                                 ui.pressed = buttons
                             }
                             override fun onFastForwardHold(held: Boolean) {
                                 ui.fastForwardHeld = held
-                                val s = sessionHolder[0] ?: return
+                                val s = sessionHolder.get() ?: return
                                 if (held) s.fastForwardDown() else s.fastForwardUp()
                             }
                             override fun onToggleFastForward() {
-                                val s = sessionHolder[0] ?: return
+                                val s = sessionHolder.get() ?: return
                                 s.setFastForwardActive(!s.fastForward.isActive)
                             }
                             override fun onMenu() = openMenu()
                             override fun onQuickSave() {
                                 container.ioScope.launch {
-                                    val ok = sessionHolder[0]?.saveState(SaveStateType.QUICK, quiet = true) != null
+                                    val ok = sessionHolder.get()?.saveState(SaveStateType.QUICK, quiet = true) != null
                                     withContext(Dispatchers.Main) {
                                         ui.toast(DeltaI18n.tr(if (ok) StrKey.GAME_QUICK_SAVED else StrKey.GAME_UNABLE_TO_SAVE_STATE))
                                     }
@@ -558,7 +597,7 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
                             }
                             override fun onQuickLoad() {
                                 container.ioScope.launch {
-                                    val ok = sessionHolder[0]?.loadState(SaveFileManager.QUICK_ID, quiet = true) == true
+                                    val ok = sessionHolder.get()?.loadState(SaveFileManager.QUICK_ID, quiet = true) == true
                                     withContext(Dispatchers.Main) {
                                         ui.toast(DeltaI18n.tr(if (ok) StrKey.GAME_QUICK_LOADED else StrKey.GAME_UNABLE_TO_LOAD_STATE))
                                     }
@@ -566,13 +605,13 @@ fun GameScreen(rom: RomEntry, resumeStateId: String?, navigator: DeltaNavigator)
                             }
                             override fun onAnalog(x: Float, y: Float) {
                                 ui.analog = x to y
-                                sessionHolder[0]?.setAnalog(0, x, y)
+                                sessionHolder.get()?.setAnalog(0, x, y)
                             }
                             override fun onRightAnalog(x: Float, y: Float) {
-                                sessionHolder[0]?.setAnalog(1, x, y)
+                                sessionHolder.get()?.setAnalog(1, x, y)
                             }
                             override fun onPointer(x: Float?, y: Float?) {
-                                sessionHolder[0]?.setPointer(x, y)
+                                sessionHolder.get()?.setPointer(x, y)
                             }
                             override fun onTouchPoints(points: List<Pair<Float, Float>>) {
                                 if (ui.touches.isNotEmpty() || points.isNotEmpty()) ui.touches = points

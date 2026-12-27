@@ -9,7 +9,11 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class SaveTransferException(message: String) : Exception(message) {
     companion object {
@@ -138,20 +142,37 @@ data class SaveStateIndex(val entries: List<SaveStateInfo> = emptyList())
  */
 class SaveFileManager(val root: File) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false; encodeDefaults = true }
-    private val running = HashSet<String>()
+    private val runningLock = Any()
+    private val runningCounts = HashMap<String, Int>()
+    private val romLocks = ConcurrentHashMap<String, Any>()
 
     val savesDirectory get() = File(root, "Saves")
     val statesDirectory get() = File(root, "States")
     val systemDirectory get() = File(root, "System")
     val cheatsDirectory get() = File(root, "Cheats")
 
-    @Synchronized
+    private fun romLock(rom: RomEntry): Any =
+        romLocks.computeIfAbsent("${rom.systemId}/${rom.baseName}") { Any() }
+
+    /** Ref-counted running state so overlapping/aborted sessions for the same ROM cannot prematurely clear it. */
     fun markRunning(rom: RomEntry, isRunning: Boolean) {
-        if (isRunning) running += rom.id else running -= rom.id
+        synchronized(runningLock) {
+            if (isRunning) {
+                runningCounts[rom.id] = (runningCounts[rom.id] ?: 0) + 1
+            } else {
+                val next = (runningCounts[rom.id] ?: 0) - 1
+                if (next > 0) {
+                    runningCounts[rom.id] = next
+                } else {
+                    runningCounts.remove(rom.id)
+                }
+            }
+        }
     }
 
-    @Synchronized
-    fun isRunning(rom: RomEntry) = rom.id in running
+    fun isRunning(rom: RomEntry): Boolean = synchronized(runningLock) {
+        (runningCounts[rom.id] ?: 0) > 0
+    }
 
     private fun ensureIdle(rom: RomEntry) {
         if (isRunning(rom)) throw SaveTransferException.gameRunning()
@@ -163,11 +184,15 @@ class SaveFileManager(val root: File) {
 
     fun hasSaveRam(rom: RomEntry) = saveRamFile(rom).isFile
 
-    fun readSaveRam(rom: RomEntry): ByteArray? = saveRamFile(rom).takeIf { it.isFile }?.readBytes()
+    fun readSaveRam(rom: RomEntry): ByteArray? = synchronized(romLock(rom)) {
+        saveRamFile(rom).takeIf { it.isFile }?.readBytes()
+    }
 
-    fun writeSaveRam(data: ByteArray, rom: RomEntry) = atomicWrite(saveRamFile(rom), data)
+    fun writeSaveRam(data: ByteArray, rom: RomEntry) = synchronized(romLock(rom)) {
+        atomicWrite(saveRamFile(rom), data)
+    }
 
-    fun importSaveRam(data: ByteArray, rom: RomEntry) {
+    fun importSaveRam(data: ByteArray, rom: RomEntry) = synchronized(romLock(rom)) {
         ensureIdle(rom)
         validateSaveRam(data)
         writeSaveRam(data, rom)
@@ -176,11 +201,11 @@ class SaveFileManager(val root: File) {
         deleteAutoStates(rom)
     }
 
-    fun exportSaveRam(rom: RomEntry): ByteArray {
+    fun exportSaveRam(rom: RomEntry): ByteArray = synchronized(romLock(rom)) {
         ensureIdle(rom)
         val data = readSaveRam(rom)
         if (data == null || data.isEmpty()) throw SaveTransferException.noSaveYet()
-        return data
+        data
     }
 
     fun suggestedSaveRamFileName(rom: RomEntry, sav: Boolean = true) = rom.baseName + if (sav) ".sav" else ".srm"
@@ -192,47 +217,49 @@ class SaveFileManager(val root: File) {
     fun screenshotFile(rom: RomEntry, id: String) = File(stateDirectory(rom), "$id.png")
     private fun indexFile(rom: RomEntry) = File(stateDirectory(rom), "states.json")
 
-    @Synchronized
-    private fun readIndex(rom: RomEntry): SaveStateIndex =
+    private fun readIndexLocked(rom: RomEntry): SaveStateIndex =
         runCatching { json.decodeFromString<SaveStateIndex>(indexFile(rom).readText()) }.getOrNull() ?: SaveStateIndex()
 
-    @Synchronized
-    private fun writeIndex(rom: RomEntry, index: SaveStateIndex) =
+    private fun writeIndexLocked(rom: RomEntry, index: SaveStateIndex) =
         atomicWrite(indexFile(rom), json.encodeToString(index).toByteArray())
 
-    @Synchronized
-    fun readStateIndex(rom: RomEntry): List<SaveStateInfo> = readIndex(rom).entries
-
-    @Synchronized
-    fun replaceStateIndex(rom: RomEntry, entries: List<SaveStateInfo>) {
-        writeIndex(rom, SaveStateIndex(entries))
+    fun readStateIndex(rom: RomEntry): List<SaveStateInfo> = synchronized(romLock(rom)) {
+        readIndexLocked(rom).entries
     }
 
-    @Synchronized
-    private fun upsert(rom: RomEntry, info: SaveStateInfo) {
-        val idx = readIndex(rom)
-        writeIndex(rom, SaveStateIndex(idx.entries.filter { it.id != info.id } + info))
+    fun replaceStateIndex(rom: RomEntry, entries: List<SaveStateInfo>) = synchronized(romLock(rom)) {
+        writeIndexLocked(rom, SaveStateIndex(entries))
+    }
+
+    private fun upsertLocked(rom: RomEntry, info: SaveStateInfo) {
+        val idx = readIndexLocked(rom)
+        writeIndexLocked(rom, SaveStateIndex(idx.entries.filter { it.id != info.id } + info))
     }
 
     /** All states (newest first) whose payload exists. */
-    fun listStates(rom: RomEntry): List<SaveStateInfo> =
-        readIndex(rom).entries.filter { stateFile(rom, it.id).isFile }.sortedByDescending { it.modifiedAt }
+    fun listStates(rom: RomEntry): List<SaveStateInfo> = synchronized(romLock(rom)) {
+        readIndexLocked(rom).entries.filter { stateFile(rom, it.id).isFile }.sortedByDescending { it.modifiedAt }
+    }
 
-    fun state(rom: RomEntry, id: String): SaveStateInfo? = readIndex(rom).entries.firstOrNull { it.id == id }
+    fun state(rom: RomEntry, id: String): SaveStateInfo? = synchronized(romLock(rom)) {
+        readIndexLocked(rom).entries.firstOrNull { it.id == id }
+    }
 
     /** Sections in Delta order: Auto Save, Quick Save, General, Locked. */
-    fun sections(rom: RomEntry): Map<SaveStateType, List<SaveStateInfo>> {
+    fun sections(rom: RomEntry): Map<SaveStateType, List<SaveStateInfo>> = synchronized(romLock(rom)) {
         val all = listStates(rom)
-        return SaveStateType.entries.associateWith { t -> all.filter { it.type == t } }
+        SaveStateType.entries.associateWith { t -> all.filter { it.type == t } }
     }
 
     /** Newest auto save, if any (used for "Resume Auto Save" / Continue Playing). */
-    fun latestAutoState(rom: RomEntry): SaveStateInfo? = listStates(rom).firstOrNull { it.isAuto }
+    fun latestAutoState(rom: RomEntry): SaveStateInfo? = synchronized(romLock(rom)) {
+        listStates(rom).firstOrNull { it.isAuto }
+    }
 
     /** The auto slot to overwrite next: the missing one, else the older of auto1/auto2. */
-    fun nextAutoId(rom: RomEntry): String {
+    fun nextAutoId(rom: RomEntry): String = synchronized(romLock(rom)) {
         val autos = listStates(rom).filter { it.isAuto }.associateBy { it.id }
-        return when {
+        when {
             AUTO_IDS[0] !in autos -> AUTO_IDS[0]
             AUTO_IDS[1] !in autos -> AUTO_IDS[1]
             else -> AUTO_IDS.minBy { autos.getValue(it).modifiedAt }
@@ -252,7 +279,7 @@ class SaveFileManager(val root: File) {
         type: SaveStateType,
         id: String? = null,
         name: String? = null,
-    ): SaveStateInfo {
+    ): SaveStateInfo = synchronized(romLock(rom)) {
         val targetId = id ?: when (type) {
             SaveStateType.AUTO -> nextAutoId(rom)
             SaveStateType.QUICK -> QUICK_ID
@@ -279,52 +306,51 @@ class SaveFileManager(val root: File) {
             coreId = header.coreId,
             systemId = header.systemId,
         )
-        upsert(rom, info)
-        return info
+        upsertLocked(rom, info)
+        info
     }
 
     private fun nextGeneralName(rom: RomEntry): String {
-        val used = listStates(rom).mapNotNull { it.name }.toSet()
-        var n = listStates(rom).count { it.kind == SaveStateInfo.KIND_GENERAL } + 1
+        val states = listStates(rom)
+        val used = states.mapNotNull { it.name }.toSet()
+        var n = states.count { it.kind == SaveStateInfo.KIND_GENERAL } + 1
         while (DeltaI18n.tr(StrKey.SAVES_DEFAULT_NUMBERED, n) in used) n++
         return DeltaI18n.tr(StrKey.SAVES_DEFAULT_NUMBERED, n)
     }
 
-    fun readState(rom: RomEntry, id: String): Pair<SaveStateHeader?, ByteArray> {
+    fun readState(rom: RomEntry, id: String): Pair<SaveStateHeader?, ByteArray> = synchronized(romLock(rom)) {
         val f = stateFile(rom, id)
         if (!f.isFile) throw SaveTransferException.noSaveYet()
-        return SaveStateContainer.decode(f.readBytes())
+        SaveStateContainer.decode(f.readBytes())
     }
 
-    fun rename(rom: RomEntry, id: String, name: String?): SaveStateInfo? {
-        val info = state(rom, id) ?: return null
+    fun rename(rom: RomEntry, id: String, name: String?): SaveStateInfo? = synchronized(romLock(rom)) {
+        val info = state(rom, id) ?: return@synchronized null
         val updated = info.copy(name = name?.trim()?.takeIf { it.isNotEmpty() })
-        upsert(rom, updated)
-        return updated
+        upsertLocked(rom, updated)
+        updated
     }
 
     /** Locks / unlocks a general state (auto and quick saves cannot be locked). */
-    fun setLocked(rom: RomEntry, id: String, locked: Boolean): SaveStateInfo? {
-        val info = state(rom, id) ?: return null
-        if (info.kind != SaveStateInfo.KIND_GENERAL) return info
+    fun setLocked(rom: RomEntry, id: String, locked: Boolean): SaveStateInfo? = synchronized(romLock(rom)) {
+        val info = state(rom, id) ?: return@synchronized null
+        if (info.kind != SaveStateInfo.KIND_GENERAL) return@synchronized info
         val updated = info.copy(locked = locked)
-        upsert(rom, updated)
-        return updated
+        upsertLocked(rom, updated)
+        updated
     }
 
-    @Synchronized
-    fun deleteState(rom: RomEntry, id: String, force: Boolean = true): Boolean {
+    fun deleteState(rom: RomEntry, id: String, force: Boolean = true): Boolean = synchronized(romLock(rom)) {
         val info = state(rom, id)
         if (!force && info?.isLocked == true) throw SaveTransferException.locked()
         val a = stateFile(rom, id).delete()
         screenshotFile(rom, id).delete()
-        val idx = readIndex(rom)
-        if (idx.entries.any { it.id == id }) writeIndex(rom, SaveStateIndex(idx.entries.filter { it.id != id }))
-        return a
+        val idx = readIndexLocked(rom)
+        if (idx.entries.any { it.id == id }) writeIndexLocked(rom, SaveStateIndex(idx.entries.filter { it.id != id }))
+        a
     }
 
-    @Synchronized
-    fun deleteAutoStates(rom: RomEntry) {
+    fun deleteAutoStates(rom: RomEntry) = synchronized(romLock(rom)) {
         val ids = LinkedHashSet<String>()
         ids.addAll(AUTO_IDS)
         ids.add("auto")
@@ -338,34 +364,36 @@ class SaveFileManager(val root: File) {
         }
     }
 
-    fun latestScreenshot(rom: RomEntry): File? =
+    fun latestScreenshot(rom: RomEntry): File? = synchronized(romLock(rom)) {
         listStates(rom).firstOrNull { screenshotFile(rom, it.id).isFile }?.let { screenshotFile(rom, it.id) }
+    }
 
-    fun exportState(rom: RomEntry, id: String): ByteArray {
+    fun exportState(rom: RomEntry, id: String): ByteArray = synchronized(romLock(rom)) {
         val f = stateFile(rom, id)
         if (!f.isFile || f.length() == 0L) throw SaveTransferException.noSaveYet()
-        return f.readBytes()
+        f.readBytes()
     }
 
     fun suggestedStateFileName(rom: RomEntry, info: SaveStateInfo): String =
         rom.baseName + "." + (info.name ?: info.id).map { if (it in "/\\:?%*|\"<>") '_' else it }.joinToString("") + ".svs"
 
     /** Imports an `.svs` / raw state as a new General state (or into [targetId] if given). */
-    fun importState(data: ByteArray, rom: RomEntry, expectedCoreId: String?, name: String? = null, targetId: String? = null): SaveStateInfo {
-        if (data.size > MAX_SAVE_BYTES * 8) throw SaveTransferException.tooLarge(data.size)
-        val (header, payload) = SaveStateContainer.decode(data)
-        if (header != null) {
-            if (header.systemId != rom.systemId) throw SaveTransferException.wrongSystem(rom.systemId, header.systemId)
-            if (expectedCoreId != null && header.coreId != expectedCoreId) throw SaveTransferException.wrongCore(expectedCoreId, header.coreId)
+    fun importState(data: ByteArray, rom: RomEntry, expectedCoreId: String?, name: String? = null, targetId: String? = null): SaveStateInfo =
+        synchronized(romLock(rom)) {
+            if (data.size > MAX_SAVE_BYTES * 8) throw SaveTransferException.tooLarge(data.size)
+            val (header, payload) = SaveStateContainer.decode(data)
+            if (header != null) {
+                if (header.systemId != rom.systemId) throw SaveTransferException.wrongSystem(rom.systemId, header.systemId)
+                if (expectedCoreId != null && header.coreId != expectedCoreId) throw SaveTransferException.wrongCore(expectedCoreId, header.coreId)
+            }
+            val normalized = header ?: SaveStateHeader(expectedCoreId ?: "unknown", rom.systemId, rom.crc32 ?: 0, System.currentTimeMillis() / 1000.0)
+            val targetType = targetId?.let { state(rom, it)?.type } ?: SaveStateType.GENERAL
+            val info = writeState(rom, payload, normalized, null, if (targetType == SaveStateType.LOCKED) SaveStateType.GENERAL else targetType, id = targetId, name = name)
+            if (!stateFile(rom, info.id).isFile) throw SaveTransferException.verificationFailed()
+            info
         }
-        val normalized = header ?: SaveStateHeader(expectedCoreId ?: "unknown", rom.systemId, rom.crc32 ?: 0, System.currentTimeMillis() / 1000.0)
-        val targetType = targetId?.let { state(rom, it)?.type } ?: SaveStateType.GENERAL
-        val info = writeState(rom, payload, normalized, null, if (targetType == SaveStateType.LOCKED) SaveStateType.GENERAL else targetType, id = targetId, name = name)
-        if (!stateFile(rom, info.id).isFile) throw SaveTransferException.verificationFailed()
-        return info
-    }
 
-    fun deleteAllData(rom: RomEntry) {
+    fun deleteAllData(rom: RomEntry) = synchronized(romLock(rom)) {
         saveRamFile(rom).delete()
         stateDirectory(rom).deleteRecursively()
     }
@@ -384,15 +412,32 @@ class SaveFileManager(val root: File) {
         }
 
         fun atomicWrite(target: File, data: ByteArray) {
-            target.parentFile?.mkdirs()
-            val tmp = File(target.parentFile, ".${target.name}.tmp")
-            tmp.outputStream().use { out ->
-                out.write(data)
-                out.fd.sync()
-            }
-            if (!tmp.renameTo(target)) {
-                target.delete()
-                if (!tmp.renameTo(target)) throw java.io.IOException("cannot write ${target.path}")
+            val dir = target.parentFile?.also { it.mkdirs() } ?: File(".")
+            val safePrefix = ".${target.name.take(64)}.".let { if (it.length < 3) ".delta." else it }
+            val tmp = File.createTempFile(safePrefix, ".tmp", dir)
+            var moved = false
+            try {
+                tmp.outputStream().use { out ->
+                    out.write(data)
+                    out.fd.sync()
+                }
+                try {
+                    Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+                moved = true
+            } finally {
+                if (!moved) runCatching { tmp.delete() }
             }
         }
     }

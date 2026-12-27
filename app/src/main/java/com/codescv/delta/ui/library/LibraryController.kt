@@ -120,17 +120,20 @@ class LibraryController(
 
     /** Grid tap: resumes the newest auto save when "Resume Where I Left Off" is on. */
     fun play(rom: RomEntry, navigator: DeltaNavigator): Job = io.launch {
+        container.sessionLifecycle.awaitIdle()
         val auto = runCatching { saves.latestAutoState(rom)?.id }.getOrNull()
         launchGame(rom, LibraryLogic.resumeStateForTap(prefs.value.autoResume, auto), navigator)
     }
 
     /** Continue Playing tap / "Resume Auto Save". */
     fun resume(rom: RomEntry, navigator: DeltaNavigator): Job = io.launch {
+        container.sessionLifecycle.awaitIdle()
         val auto = runCatching { saves.latestAutoState(rom)?.id }.getOrNull()
         launchGame(rom, LibraryLogic.resumeStateForContinue(auto), navigator)
     }
 
     fun playState(rom: RomEntry, stateId: String?, navigator: DeltaNavigator): Job = io.launch {
+        container.sessionLifecycle.awaitIdle()
         launchGame(rom, stateId, navigator)
     }
 
@@ -141,6 +144,7 @@ class LibraryController(
     }
 
     suspend fun menuInfo(rom: RomEntry): RomMenuInfo = withContext(Dispatchers.IO) {
+        container.sessionLifecycle.awaitIdle()
         runCatching {
             val states = saves.listStates(rom)
             RomMenuInfo(states.firstOrNull { it.isAuto }?.id, saves.hasSaveRam(rom), states.firstOrNull())

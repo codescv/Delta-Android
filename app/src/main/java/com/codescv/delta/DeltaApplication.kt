@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Build
 import com.codescv.delta.diag.CrashLogRecorder
 import com.codescv.delta.diag.DeltaDiagLog
+import com.codescv.delta.emulation.SessionLifecycleCoordinator
 import com.codescv.delta.i18n.AppLanguage
 import com.codescv.delta.i18n.DeltaI18n
 import com.codescv.delta.library.CoverArtFetcher
@@ -38,6 +39,7 @@ class AppContainer(val app: Application) {
 
     val preferences = PreferencesStore(File(root, "preferences.json"))
     val saves = SaveFileManager(root)
+    val sessionLifecycle = SessionLifecycleCoordinator()
 
     val openVgdb: OpenVgdbTable by lazy {
         runCatching {
