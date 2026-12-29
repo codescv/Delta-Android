@@ -1,0 +1,9 @@
+// Delta iOS app settings (Delta target, Debug + Release).
+// iOS versions track independently from Android (see ios/README.md).
+MARKETING_VERSION = 2.2.6
+CURRENT_PROJECT_VERSION = 226
+PRODUCT_BUNDLE_IDENTIFIER = com.codescv.delta
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+
+// Optional git-ignored local overrides (see Signing.local.xcconfig.example).
+#include? "Signing.local.xcconfig"

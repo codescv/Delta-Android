@@ -47,4 +47,27 @@ vendored under `app/src/main/cpp/cores/`.
 
 Test-only dependencies (e.g. JUnit) are not shipped in the APK.
 
+## iOS (`ios/`)
+
+The iOS app under `ios/` vendors the same emulator cores and `libretro-common`
+sources under `ios/Native/cores/` with the same licenses listed above:
+
+| Component | Used for | License | Upstream |
+|---|---|---|---|
+| vba-next | Game Boy Advance | GPL-2.0-or-later (Blargg sound modules LGPL-2.1-or-later) | https://github.com/libretro/vba-next |
+| gambatte | Game Boy / Game Boy Color | GPL-2.0 (`libgambatte`); MIT (libretro resampler glue) | https://github.com/libretro/gambatte-libretro |
+| QuickNES (`nes_emu`) | NES | LGPL-2.1-or-later (some files GPL-2.0-or-later) | https://github.com/libretro/QuickNES_Core |
+| snes9x2005 | Super Nintendo | Snes9x license (non-commercial use only); libretro port glue MIT; ndssfc-derived parts GPL-2.0-or-later — see `ios/Native/cores/snes9x2005/copyright` | https://github.com/libretro/snes9x2005 |
+| Genesis Plus GX | Sega Genesis / Mega Drive | Genesis Plus license (non-commercial, MAME-style source redistribution terms); some sound / CPU modules BSD or LGPL-2.1 | https://github.com/libretro/Genesis-Plus-GX |
+| melonDS | Nintendo DS | GPL-3.0-or-later | https://github.com/melonDS-emu/melonDS |
+| parallel-n64 | Nintendo 64 | GPL-2.0-or-later (angrylion BSD-3-Clause; cxd4 CC0-1.0) | https://github.com/libretro/parallel-n64 |
+| libretro-common | File / string / VFS helpers shared by the cores | MIT | https://github.com/libretro/libretro-common |
+
+The iOS bundle also includes official `.deltaskin` controller skins and UI
+assets (`ios/BundleResources/ControllerSkins/`, `ios/BundleResources/DeltaAssets/`,
+AGPL-3.0, derived from https://github.com/rileytestut/Delta) and the OpenVGDB
+box-art index (`ios/BundleResources/OpenVGDB/openvgdb_boxart.tsv`, MIT,
+https://github.com/OpenVGDB/OpenVGDB). The same non-commercial redistribution
+notice for snes9x2005 and Genesis Plus GX applies to iOS builds.
+
 No ROMs or BIOS images are distributed with this project.

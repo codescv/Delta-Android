@@ -1,0 +1,454 @@
+{
+  "project_name": "Delta",
+  "app_target": "Delta",
+  "xcode_dir": "Delta.xcodeproj",
+  "synchronized_root": "Delta",
+  "xcconfig": "Config/Delta.xcconfig",
+  "info_plist": "Config/Info.plist",
+  "bridging_header": "Config/Delta-Bridging-Header.h",
+  "deployment_target": "17.0",
+  "swift_version": "5.0",
+  "bundle_resources": [
+    "BundleResources/ControllerSkins",
+    "BundleResources/DeltaAssets",
+    "BundleResources/OpenVGDB"
+  ],
+  "app_header_search_paths": [
+    "$(SRCROOT)/Native/bridge",
+    "$(SRCROOT)/Native/core"
+  ],
+  "app_other_ldflags": [
+    "-lc++"
+  ],
+  "retro_prefix_syms": [
+    "retro_set_environment",
+    "retro_set_video_refresh",
+    "retro_set_audio_sample",
+    "retro_set_audio_sample_batch",
+    "retro_set_input_poll",
+    "retro_set_input_state",
+    "retro_init",
+    "retro_deinit",
+    "retro_api_version",
+    "retro_get_system_info",
+    "retro_get_system_av_info",
+    "retro_set_controller_port_device",
+    "retro_reset",
+    "retro_run",
+    "retro_serialize_size",
+    "retro_serialize",
+    "retro_unserialize",
+    "retro_cheat_reset",
+    "retro_cheat_set",
+    "retro_load_game",
+    "retro_load_game_special",
+    "retro_unload_game",
+    "retro_get_region",
+    "retro_get_memory_data",
+    "retro_get_memory_size",
+    "option_defs_us",
+    "option_defs_intl",
+    "option_cats_us",
+    "options_us",
+    "options_intl",
+    "log_cb"
+  ],
+  "common_core_cflags": [
+    "-fvisibility=hidden",
+    "-Wno-everything"
+  ],
+  "common_core_defines": [
+    "HAVE_NO_LANGEXTRA",
+    "__LIBRETRO__"
+  ],
+  "n64_textual_c": [
+    "Native/cores/parallel-n64/mupen64plus-rsp-cxd4/module.c",
+    "Native/cores/parallel-n64/mupen64plus-rsp-cxd4/su.c",
+    "Native/cores/parallel-n64/mupen64plus-rsp-cxd4/vu/add.c",
+    "Native/cores/parallel-n64/mupen64plus-rsp-cxd4/vu/divide.c",
+    "Native/cores/parallel-n64/mupen64plus-rsp-cxd4/vu/logical.c",
+    "Native/cores/parallel-n64/mupen64plus-rsp-cxd4/vu/multiply.c",
+    "Native/cores/parallel-n64/mupen64plus-rsp-cxd4/vu/select.c",
+    "Native/cores/parallel-n64/mupen64plus-rsp-cxd4/vu/vu.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/blender.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/combiner.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/coverage.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/dither.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/dps.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/fbuffer.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/fill_tri.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/rasterizer.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/rdram.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/tcoord.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/tex.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/tmem.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/rdp/zbuffer.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/vi.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/vi/divot.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/vi/fetch.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/vi/fill.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/vi/gamma.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/vi/lerp.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/vi/restore.c",
+    "Native/cores/parallel-n64/mupen64plus-video-angrylion/n64video/vi/video.c"
+  ],
+  "libraries": [
+    {
+      "name": "libretro_common_vfs",
+      "srcs": [
+        "Native/cores/libretro-common/compat/compat_posix_string.c",
+        "Native/cores/libretro-common/compat/compat_snprintf.c",
+        "Native/cores/libretro-common/compat/compat_strcasestr.c",
+        "Native/cores/libretro-common/compat/compat_strl.c",
+        "Native/cores/libretro-common/compat/fopen_utf8.c",
+        "Native/cores/libretro-common/encodings/encoding_utf.c",
+        "Native/cores/libretro-common/file/file_path.c",
+        "Native/cores/libretro-common/file/file_path_io.c",
+        "Native/cores/libretro-common/memalign.c",
+        "Native/cores/libretro-common/streams/file_stream.c",
+        "Native/cores/libretro-common/streams/file_stream_transforms.c",
+        "Native/cores/libretro-common/streams/memory_stream.c",
+        "Native/cores/libretro-common/string/rstrtod.c",
+        "Native/cores/libretro-common/string/stdstring.c",
+        "Native/cores/libretro-common/time/rtime.c",
+        "Native/cores/libretro-common/vfs/vfs_implementation.c"
+      ],
+      "header_search_paths": [
+        "$(SRCROOT)/Native/cores/libretro-common/include"
+      ],
+      "other_cflags": [
+        "-Wno-everything"
+      ],
+      "debug_opt": "2",
+      "release_opt": "s"
+    },
+    {
+      "name": "vba_next_core",
+      "use_common_core": true,
+      "retro_prefix": "vbanext",
+      "srcs": [
+        "Native/cores/vba-next/libretro/libretro.c",
+        "Native/cores/vba-next/src/gba.c",
+        "Native/cores/vba-next/src/memory.c",
+        "Native/cores/vba-next/src/sound.c",
+        "Native/cores/vba-next/src/system.c"
+      ],
+      "defines": [
+        "HAVE_HLE_BIOS",
+        "FRONTEND_SUPPORTS_RGB565",
+        "USE_CHEATS",
+        "LOAD_FROM_MEMORY",
+        "INLINE=inline"
+      ],
+      "header_search_paths": [
+        "$(SRCROOT)/Native/cores/libretro-common/include",
+        "$(SRCROOT)/Native/cores/vba-next",
+        "$(SRCROOT)/Native/cores/vba-next/src",
+        "$(SRCROOT)/Native/cores/vba-next/libretro"
+      ],
+      "debug_opt": "2",
+      "release_opt": "s"
+    },
+    {
+      "name": "gambatte_core",
+      "use_common_core": true,
+      "retro_prefix": "gambatte",
+      "src_globs": [
+        "Native/cores/gambatte/libgambatte/src/**/*.cpp",
+        "Native/cores/gambatte/libgambatte/libretro/*.c",
+        "Native/cores/gambatte/libgambatte/libretro/*.cpp"
+      ],
+      "defines": [
+        "VIDEO_RGB565",
+        "HAVE_STDINT_H",
+        "HAVE_INTTYPES_H",
+        "CC_RESAMPLER_NO_HIGHPASS"
+      ],
+      "header_search_paths": [
+        "$(SRCROOT)/Native/cores/libretro-common/include",
+        "$(SRCROOT)/Native/cores/gambatte/libgambatte/src",
+        "$(SRCROOT)/Native/cores/gambatte/libgambatte/include",
+        "$(SRCROOT)/Native/cores/gambatte/common",
+        "$(SRCROOT)/Native/cores/gambatte/libgambatte/libretro"
+      ],
+      "cxx_std": "gnu++14",
+      "debug_opt": "2",
+      "release_opt": "s"
+    },
+    {
+      "name": "quicknes_core",
+      "use_common_core": true,
+      "retro_prefix": "quicknes",
+      "src_globs": [
+        "Native/cores/quicknes/nes_emu/*.cpp",
+        "Native/cores/quicknes/libretro/*.cpp"
+      ],
+      "header_search_paths": [
+        "$(SRCROOT)/Native/cores/libretro-common/include",
+        "$(SRCROOT)/Native/cores/quicknes",
+        "$(SRCROOT)/Native/cores/quicknes/nes_emu",
+        "$(SRCROOT)/Native/cores/quicknes/libretro"
+      ],
+      "cxx_std": "gnu++14",
+      "debug_opt": "2",
+      "release_opt": "s"
+    },
+    {
+      "name": "snes9x_core",
+      "use_common_core": true,
+      "retro_prefix": "snes9x",
+      "srcs": [
+        "Native/cores/snes9x2005/libretro.c"
+      ],
+      "src_globs": [
+        "Native/cores/snes9x2005/source/*.c"
+      ],
+      "src_excludes": [
+        "Native/cores/snes9x2005/source/dsp1emu.c",
+        "Native/cores/snes9x2005/source/dsp2emu.c",
+        "Native/cores/snes9x2005/source/dsp4emu.c"
+      ],
+      "defines": [
+        "LOAD_FROM_MEMORY",
+        "LAGFIX"
+      ],
+      "header_search_paths": [
+        "$(SRCROOT)/Native/cores/libretro-common/include",
+        "$(SRCROOT)/Native/cores/snes9x2005",
+        "$(SRCROOT)/Native/cores/snes9x2005/source"
+      ],
+      "debug_opt": "2",
+      "release_opt": "s"
+    },
+    {
+      "name": "genesis_plus_gx_core",
+      "use_common_core": true,
+      "retro_prefix": "gpgx",
+      "src_globs": [
+        "Native/cores/genesis-plus-gx/**/*.c"
+      ],
+      "defines": [
+        "USE_16BPP_RENDERING",
+        "FRONTEND_SUPPORTS_RGB565",
+        "LSB_FIRST",
+        "BYTE_ORDER=LITTLE_ENDIAN",
+        "HAVE_ZLIB",
+        "USE_LIBRETRO_VFS",
+        "USE_LIBTREMOR",
+        "USE_PER_SOUND_CHANNELS_CONFIG",
+        "M68K_OVERCLOCK_SHIFT=20",
+        "Z80_OVERCLOCK_SHIFT=20",
+        "HAVE_YM3438_CORE",
+        "HAVE_OPLL_CORE",
+        "MAXROMSIZE=33554432",
+        "vram=gpgx_vram"
+      ],
+      "quoted_defines": {
+        "GIT_VERSION": "b9c2316"
+      },
+      "header_search_paths": [
+        "$(SRCROOT)/Native/cores/libretro-common/include",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/core",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/core/z80",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/core/m68k",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/core/ntsc",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/core/sound",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/core/sound/minimp3",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/core/sound/tremor",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/core/input_hw",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/core/cd_hw",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/core/cart_hw",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/core/cart_hw/svp",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/libretro",
+        "$(SRCROOT)/Native/cores/genesis-plus-gx/libretro/deps/zlib-1.2.11"
+      ],
+      "debug_opt": "2",
+      "release_opt": "s"
+    },
+    {
+      "name": "melonds_c_deps",
+      "use_common_core": true,
+      "retro_prefix": "melonds",
+      "src_globs": [
+        "Native/cores/melonds/src/**/*.c"
+      ],
+      "defines": [
+        "HAVE_WIFI",
+        "CORE",
+        "video_cb=melonds_video_cb",
+        "environ_cb=melonds_environ_cb"
+      ],
+      "quoted_defines": {
+        "MELONDS_VERSION": "0.9.3",
+        "GIT_VERSION": "66b5d26"
+      },
+      "header_search_paths": [
+        "$(SRCROOT)/Native/cores/libretro-common/include",
+        "$(SRCROOT)/Native/cores/melonds/src",
+        "$(SRCROOT)/Native/cores/melonds/src/frontend",
+        "$(SRCROOT)/Native/cores/melonds/src/libretro",
+        "$(SRCROOT)/Native/cores/melonds/src/teakra/include",
+        "$(SRCROOT)/Native/cores/melonds/src/teakra/src"
+      ],
+      "debug_opt": "2",
+      "release_opt": "s"
+    },
+    {
+      "name": "melonds_core",
+      "use_common_core": true,
+      "retro_prefix": "melonds",
+      "src_globs": [
+        "Native/cores/melonds/src/**/*.cpp"
+      ],
+      "src_exclude_globs": [
+        "Native/cores/melonds/src/ARMJIT*.cpp",
+        "Native/cores/melonds/src/ARM_InstrInfo.cpp",
+        "Native/cores/melonds/src/GPU_OpenGL.cpp",
+        "Native/cores/melonds/src/GPU3D_OpenGL.cpp",
+        "Native/cores/melonds/src/OpenGLSupport.cpp",
+        "Native/cores/melonds/src/libretro/opengl.cpp",
+        "Native/cores/melonds/src/teakra/src/test*.cpp"
+      ],
+      "defines": [
+        "HAVE_WIFI",
+        "CORE",
+        "video_cb=melonds_video_cb",
+        "environ_cb=melonds_environ_cb"
+      ],
+      "quoted_defines": {
+        "MELONDS_VERSION": "0.9.3",
+        "GIT_VERSION": "66b5d26"
+      },
+      "header_search_paths": [
+        "$(SRCROOT)/Native/cores/libretro-common/include",
+        "$(SRCROOT)/Native/cores/melonds/src",
+        "$(SRCROOT)/Native/cores/melonds/src/frontend",
+        "$(SRCROOT)/Native/cores/melonds/src/libretro",
+        "$(SRCROOT)/Native/cores/melonds/src/teakra/include",
+        "$(SRCROOT)/Native/cores/melonds/src/teakra/src"
+      ],
+      "cxx_std": "c++17",
+      "debug_opt": "2",
+      "release_opt": "s"
+    },
+    {
+      "name": "parallel_n64_c_deps",
+      "use_common_core": true,
+      "retro_prefix": "n64",
+      "src_globs": [
+        "Native/cores/parallel-n64/**/*.c"
+      ],
+      "src_excludes_ref": "n64_textual_c",
+      "defines": [
+        "HAVE_LLE",
+        "HAVE_THR_AL",
+        "INLINE=inline",
+        "M64P_PLUGIN_API",
+        "M64P_CORE_PROTOTYPES"
+      ],
+      "quoted_defines": {
+        "GIT_VERSION": "bdfbe0b"
+      },
+      "extra_cflags": [
+        "-fcommon",
+        "-fwrapv"
+      ],
+      "header_search_paths": [
+        "$(SRCROOT)/Native/cores/libretro-common/include",
+        "$(SRCROOT)/Native/cores/parallel-n64",
+        "$(SRCROOT)/Native/cores/parallel-n64/libretro",
+        "$(SRCROOT)/Native/cores/parallel-n64/libretro-common/include",
+        "$(SRCROOT)/Native/cores/parallel-n64/mupen64plus-core/src",
+        "$(SRCROOT)/Native/cores/parallel-n64/mupen64plus-core/src/api",
+        "$(SRCROOT)/Native/cores/parallel-n64/mupen64plus-core/custom",
+        "$(SRCROOT)/Native/cores/parallel-n64/mupen64plus-core/subprojects/md5",
+        "$(SRCROOT)/Native/cores/parallel-n64/mupen64plus-core/src/plugin/audio_libretro"
+      ],
+      "debug_opt": "2",
+      "release_opt": "s"
+    },
+    {
+      "name": "parallel_n64_core",
+      "use_common_core": true,
+      "retro_prefix": "n64",
+      "srcs": [
+        "Native/cores/parallel-n64/Graphics/RDP/gDP_funcs.cpp",
+        "Native/cores/parallel-n64/Graphics/RSP/gSP_funcs.cpp"
+      ],
+      "defines": [
+        "HAVE_LLE",
+        "HAVE_THR_AL",
+        "INLINE=inline",
+        "M64P_PLUGIN_API",
+        "M64P_CORE_PROTOTYPES"
+      ],
+      "quoted_defines": {
+        "GIT_VERSION": "bdfbe0b"
+      },
+      "extra_cflags": [
+        "-fcommon",
+        "-fwrapv"
+      ],
+      "header_search_paths": [
+        "$(SRCROOT)/Native/cores/libretro-common/include",
+        "$(SRCROOT)/Native/cores/parallel-n64",
+        "$(SRCROOT)/Native/cores/parallel-n64/libretro",
+        "$(SRCROOT)/Native/cores/parallel-n64/libretro-common/include",
+        "$(SRCROOT)/Native/cores/parallel-n64/mupen64plus-core/src",
+        "$(SRCROOT)/Native/cores/parallel-n64/mupen64plus-core/src/api",
+        "$(SRCROOT)/Native/cores/parallel-n64/mupen64plus-core/custom",
+        "$(SRCROOT)/Native/cores/parallel-n64/mupen64plus-core/subprojects/md5",
+        "$(SRCROOT)/Native/cores/parallel-n64/mupen64plus-core/src/plugin/audio_libretro"
+      ],
+      "cxx_std": "gnu++14",
+      "debug_opt": "2",
+      "release_opt": "s"
+    },
+    {
+      "name": "chip8_core",
+      "srcs": [
+        "Native/core/builtin_cores.c",
+        "Native/core/chip8_libretro.c",
+        "Native/core/chip8_machine.c",
+        "Native/core/demo_roms.c"
+      ],
+      "header_search_paths": [
+        "$(SRCROOT)/Native/core"
+      ],
+      "c_std": "c11",
+      "debug_opt": "0",
+      "release_opt": "s"
+    },
+    {
+      "name": "libretro_host",
+      "srcs": [
+        "Native/core/audio_resampler.cc",
+        "Native/core/audio_ring_buffer.cc",
+        "Native/core/emu_util.cc",
+        "Native/core/libretro_host.cc",
+        "Native/core/pixel_convert.cc"
+      ],
+      "header_search_paths": [
+        "$(SRCROOT)/Native/core"
+      ],
+      "cxx_std": "c++20",
+      "debug_opt": "0",
+      "release_opt": "s"
+    },
+    {
+      "name": "DeltaBridge",
+      "srcs": [
+        "Native/bridge/LRBridge.mm"
+      ],
+      "header_search_paths": [
+        "$(SRCROOT)/Native/bridge",
+        "$(SRCROOT)/Native/core"
+      ],
+      "cxx_std": "c++20",
+      "enable_objc_arc": true,
+      "debug_opt": "0",
+      "release_opt": "s"
+    }
+  ]
+}

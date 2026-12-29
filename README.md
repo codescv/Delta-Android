@@ -63,6 +63,13 @@ bash tools/ci_gates.sh
 Point Gradle at your SDK with `ANDROID_HOME` or a `local.properties` file
 containing `sdk.dir=/path/to/Android/Sdk`.
 
+## iOS
+
+A self-contained Xcode 16+ project for iOS 17+ lives under [`ios/`](ios/README.md)
+with the same 7 statically linked emulator cores, `.deltaskin` skins, OpenVGDB
+cover art lookup, and Google Drive / WebDAV save sync. Its version is tracked
+independently in `ios/Config/Delta.xcconfig` (`ios-vX.Y.Z` tags).
+
 ## Release builds and signing
 
 `./gradlew assembleRelease` signs with a release keystore when these
